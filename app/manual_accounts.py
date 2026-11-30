@@ -1,8 +1,8 @@
 """Ручное добавление Яндекс-аккаунтов из ЛК «Реклама» (2026-11-30).
 
 Человек входит в Яндекс ID в Chrome на ПК (WSL) через живой экран в ЛК;
-скрипт ParsYa manual_account_login.py сохраняет cookies и, в режиме org,
-создаёт организацию. Аккаунт сразу привязан к подключению Click.ru.
+скрипт ParsYa manual_account_login.py сохраняет cookies. Аккаунт сразу привязан к
+подключению Click.ru. Организации (режим org) создаёт Click.ru при запуске РК.
 
 Экран входа и ввод — личные: сеанс видит только тот, кто его начал, всё
 хранится в памяти процесса, команды (в них бывает пароль) стираются сразу
@@ -39,9 +39,6 @@ class StartIn(BaseModel):
     connection_id: int = Field(ge=1)
     mode: Literal["main", "org"]
     login: str = Field(default="", max_length=128)
-    org_inn: str = Field(default="", max_length=14)
-    org_phone: str = Field(default="", max_length=30)
-    org_email: str = Field(default="", max_length=120)
 
 
 class CommandIn(BaseModel):
@@ -68,20 +65,6 @@ class StateIn(BaseModel):
 class BindIn(BaseModel):
     connection_id: int = Field(ge=1)
     mode: Literal["main", "org"]
-
-
-def valid_inn(inn: str) -> bool:
-    """Контрольные цифры ИНН (10 — юрлицо, 12 — ИП/самозанятый)."""
-    if not re.fullmatch(r"\d{10}|\d{12}", inn):
-        return False
-    d = [int(x) for x in inn]
-
-    def check(weights: list[int]) -> int:
-        return sum(w * x for w, x in zip(weights, d)) % 11 % 10
-    if len(d) == 10:
-        return check([2, 4, 10, 3, 5, 9, 4, 6, 8]) == d[9]
-    return (check([7, 2, 4, 10, 3, 5, 9, 4, 6, 8]) == d[10]
-            and check([3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8]) == d[11])
 
 
 def _gc() -> None:
@@ -168,15 +151,10 @@ def build_router(principal_dep: Callable, require_user: Callable, addavto_auth: 
     @router.post("/api/v1/manual-accounts/start", status_code=202)
     def start(payload: StartIn, principal: dict = Depends(principal_dep)):
         uid = require_user(principal)
-        inn = re.sub(r"\D", "", payload.org_inn)
-        if inn and not valid_inn(inn):
-            raise HTTPException(status_code=422, detail="ИНН с ошибкой: проверьте цифры")
         if payload.login:
             row = account(payload.login)  # продолжение: привязка и режим — из пула
             if row["clickru_connection_id"] != payload.connection_id or row["launch_mode"] != payload.mode:
                 raise HTTPException(status_code=409, detail="Привязка аккаунта изменилась — обновите страницу")
-        if payload.mode == "org" and not inn and not (payload.login and row["org_name"]):
-            raise HTTPException(status_code=422, detail="Для создания организации нужен ИНН")
         check_connection(payload.connection_id)
         with _LOCK:
             _gc()
@@ -190,8 +168,7 @@ def build_router(principal_dep: Callable, require_user: Callable, addavto_auth: 
                               "message": "Открываю Chrome…", "interactive": False, "screenshot_b64": "", "url": "",
                               "result": None, "error": "", "touched": time.time()}
         script_payload = {"session_id": sid, "connection_id": payload.connection_id, "mode": payload.mode,
-                          "login": payload.login, "org_inn": inn, "org_phone": payload.org_phone,
-                          "org_email": payload.org_email, "added_by": str(principal.get("email") or ""),
+                          "login": payload.login, "added_by": str(principal.get("email") or ""),
                           "timeout": SESSION_SECONDS}
         threading.Thread(target=_run, args=(sid, script_payload), daemon=True).start()
         return {"session_id": sid}

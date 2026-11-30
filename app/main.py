@@ -2936,6 +2936,11 @@ def addavto_provision_direct_account(
         stdin_payload["clickru"] = payload["clickru"]
     if payload.get("bound"):  # 2026-11-30: аккаунт, добавленный вручную и привязанный к этому Click.ru
         stdin_payload["bound"] = True
+    if payload.get("multi_login"):  # основной аккаунт режима org (много организаций на одном Яндекс ID)
+        login = str(payload["multi_login"])
+        if not _POOL_LOGIN_RE.match(login):
+            raise HTTPException(status_code=422, detail="Некорректный логин")
+        stdin_payload["multi_login"] = login
 
     result, error, _ = _run_addavto_selenium_script(
         "provision_next_direct_account.py", args, stdin_payload, 280,

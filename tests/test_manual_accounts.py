@@ -50,18 +50,13 @@ def _start(**kw):
     return client.post("/api/v1/manual-accounts/start", json={"connection_id": 5, "mode": "main", **kw})
 
 
-def test_inn_checksum():
-    assert ma.valid_inn("7707083893") and ma.valid_inn("500100732259")
-    assert not ma.valid_inn("7707083894") and not ma.valid_inn("123") and not ma.valid_inn("500100732258")
-
-
 def test_session_flow_and_privacy(monkeypatch):
     started = _setup(monkeypatch)
-    r = _start(mode="org", org_inn="7707083893", org_phone="+79990000000")
+    r = _start(mode="org")
     assert r.status_code == 202, r.text
     sid = r.json()["session_id"]
     time.sleep(0.2)
-    assert started[0]["mode"] == "org" and started[0]["org_inn"] == "7707083893" and started[0]["connection_id"] == 5
+    assert started[0]["mode"] == "org" and started[0]["connection_id"] == 5
     assert _start().status_code == 409  # второй сеанс того же человека
     url = f"/api/v1/manual-accounts/sessions/{sid}"
     assert client.post(url + "/command", json={"action": "text", "text": "secret"}).status_code == 200
@@ -84,9 +79,7 @@ def test_session_flow_and_privacy(monkeypatch):
 def test_rejects(monkeypatch):
     _setup(monkeypatch)
     assert _start(connection_id=6).status_code == 404
-    assert _start(mode="org", org_inn="7707083894").status_code == 422
     assert _start(mode="x").status_code == 422
-    assert _start(mode="org").status_code == 422  # организацию без ИНН не создать
     assert client.post("/api/addavto/manual-login/zzz/state", json={}).status_code == 401
     # неизвестный (после рестарта сервиса) сеанс — скрипту велено закрыться
     assert client.post("/api/addavto/manual-login/zzz/state", headers=A, json={}).json()["cancelled"]
@@ -99,4 +92,6 @@ def test_provision_passes_bound(monkeypatch):
                         lambda script, args, stdin, t, d: (calls.append(stdin) or {"account_id": 1}, None, ""))
     client.post("/api/addavto/provision-direct-account", headers=A, json={"clickru": {"connection_id": 5}, "bound": True})
     client.post("/api/addavto/provision-direct-account", headers=A, json={"clickru": {"connection_id": 5}})
-    assert calls[0]["bound"] is True and "bound" not in calls[1]
+    client.post("/api/addavto/provision-direct-account", headers=A, json={"clickru": {"connection_id": 5}, "multi_login": "a@b.ru"})
+    assert calls[0]["bound"] is True and "bound" not in calls[1] and calls[2]["multi_login"] == "a@b.ru"
+    assert client.post("/api/addavto/provision-direct-account", headers=A, json={"multi_login": "a; b"}).status_code == 422
