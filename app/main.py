@@ -2794,6 +2794,11 @@ def _yandex_pool_row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
         "has_cookies": bool(row.get("has_cookies")),
         "direct_account_id": row.get("direct_account_id"),
         "direct_connected_at": row["direct_connected_at"].isoformat() if row.get("direct_connected_at") else None,
+        # Добавленные вручную из ЛК (2026-11-30): привязка к Click.ru и режим запуска.
+        "source": row.get("source") or "auto",
+        "clickru_connection_id": row.get("clickru_connection_id"),
+        "launch_mode": row.get("launch_mode"),
+        "org_name": row.get("org_name"),
     }
 
 
@@ -2807,6 +2812,7 @@ def addavto_list_yandex_pool_accounts(authorization: str | None = Header(default
         cursor.execute(
             "SELECT login, status, is_free, metrika_access_token, metrika_token_expires_at, "
             "metrika_connected_at, created_at, updated_at, last_error, direct_account_id, direct_connected_at, "
+            "source, clickru_connection_id, launch_mode, org_name, "
             "(cookies_json IS NOT NULL AND cookies_json <> \"\") AS has_cookies "
             "FROM yandex_accounts ORDER BY login"
         )
@@ -2928,6 +2934,8 @@ def addavto_provision_direct_account(
     stdin_payload: dict[str, Any] = {}
     if isinstance(payload.get("clickru"), dict):
         stdin_payload["clickru"] = payload["clickru"]
+    if payload.get("bound"):  # 2026-11-30: аккаунт, добавленный вручную и привязанный к этому Click.ru
+        stdin_payload["bound"] = True
 
     result, error, _ = _run_addavto_selenium_script(
         "provision_next_direct_account.py", args, stdin_payload, 280,
@@ -5877,6 +5885,13 @@ from .sites_infra import build_router as _build_sites_router  # noqa: E402
 
 app.include_router(_build_sites_router(public_api_principal, require_user_principal, ADDAVTO_BASE_URL,
                                        ADDAVTO_ADMIN_USER, ADDAVTO_ADMIN_PASSWORD, addavto_auth))
+
+# Ручное добавление Яндекс-аккаунтов из ЛК (2026-11-30): app/manual_accounts.py.
+from .manual_accounts import build_router as _build_manual_accounts_router  # noqa: E402
+
+app.include_router(_build_manual_accounts_router(public_api_principal, require_user_principal, addavto_auth,
+                                                 _yandex_pool_mysql_config, ADDAVTO_BASE_URL,
+                                                 ADDAVTO_ADMIN_USER, ADDAVTO_ADMIN_PASSWORD))
 
 # «Студия креативов» ЛК (2026-11-19): дизайны на сервере + ИИ (app/studio.py).
 from .studio import build_router as _build_studio_router  # noqa: E402
