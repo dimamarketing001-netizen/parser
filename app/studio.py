@@ -516,7 +516,8 @@ for the main person: apparent gender and age group, skin tone (e.g. fair, olive,
 (or bald), eye color if visible, facial hair, glasses ONLY if actually worn, facial expression (smiling / closed mouth / open mouth);
 then clothing with colors, notable accessories, pose or action, and the setting in 2-4 words; add "black and white" if the photo is monochrome.
 Never name or guess who the person is. No quality words, no style words."""
-CHAR_STYLES = ("anime", "pixar", "comic", "toon", "oil", "watercolor", "pastel", "pencil", "sketch", "ink")
+CHAR_STYLES = ("anime", "pixar", "comic", "toon", "oil", "watercolor", "pastel", "pencil", "sketch", "ink",
+               "knife", "glaze", "pointillism", "allaprima")
 
 
 def char_desc_clean(raw: Any) -> str:
