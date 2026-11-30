@@ -66,6 +66,7 @@ def test_session_flow_and_privacy(monkeypatch):
     url = f"/api/v1/manual-accounts/sessions/{sid}"
     assert client.post(url + "/command", json={"action": "text", "text": "secret"}).status_code == 200
     assert client.post(url + "/command", json={"action": "click"}).status_code == 422
+    assert client.post(url + "/command", json={"action": "scroll", "dy": 99999}).status_code == 422
     s = client.post(f"/api/addavto/manual-login/{sid}/state", headers=A, json={"phase": "login", "screenshot_b64": "AAA"}).json()
     assert s["commands"][0]["text"] == "secret" and not s["cancelled"]
     # выданная команда стёрта
@@ -85,6 +86,7 @@ def test_rejects(monkeypatch):
     assert _start(connection_id=6).status_code == 404
     assert _start(mode="org", org_inn="7707083894").status_code == 422
     assert _start(mode="x").status_code == 422
+    assert _start(mode="org").status_code == 422  # организацию без ИНН не создать
     assert client.post("/api/addavto/manual-login/zzz/state", json={}).status_code == 401
     # неизвестный (после рестарта сервиса) сеанс — скрипту велено закрыться
     assert client.post("/api/addavto/manual-login/zzz/state", headers=A, json={}).json()["cancelled"]

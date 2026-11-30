@@ -45,7 +45,8 @@ class StartIn(BaseModel):
 
 
 class CommandIn(BaseModel):
-    action: Literal["click", "drag", "key", "text", "refresh"]
+    action: Literal["click", "drag", "key", "text", "refresh", "scroll"]
+    dy: float | None = Field(default=None, ge=-3000, le=3000)
     x_ratio: float | None = Field(default=None, ge=0, le=1)
     y_ratio: float | None = Field(default=None, ge=0, le=1)
     to_x_ratio: float | None = Field(default=None, ge=0, le=1)
@@ -174,6 +175,8 @@ def build_router(principal_dep: Callable, require_user: Callable, addavto_auth: 
             row = account(payload.login)  # продолжение: привязка и режим — из пула
             if row["clickru_connection_id"] != payload.connection_id or row["launch_mode"] != payload.mode:
                 raise HTTPException(status_code=409, detail="Привязка аккаунта изменилась — обновите страницу")
+        if payload.mode == "org" and not inn and not (payload.login and row["org_name"]):
+            raise HTTPException(status_code=422, detail="Для создания организации нужен ИНН")
         check_connection(payload.connection_id)
         with _LOCK:
             _gc()
