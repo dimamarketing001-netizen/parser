@@ -185,6 +185,17 @@ class PhotoCutoutIn(BaseModel):
     fine: bool = False
 
 
+class PhotoAIRetouchIn(BaseModel):
+    image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
+    level: str = Field(default="natural", pattern="^(natural|beauty)$")
+    keep: float = Field(default=0.7, ge=0, le=1)
+    amount: float = Field(default=1.0, ge=0, le=1)
+
+
+class PhotoFacesIn(BaseModel):
+    image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
+
+
 class PhotoBgIn(BaseModel):
     image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
     bg: str | None = Field(default=None, max_length=MAX_IMAGE_BYTES * 2)
@@ -739,6 +750,7 @@ _rembg_lock = asyncio.Semaphore(1)
 
 _CUTOUT_PY = Path(os.getenv("STUDIO_CUTOUT_PYTHON", str(Path.home() / "ParsYa/.venv-sd/bin/python")))
 _RETOUCH_WORKER = Path(os.getenv("STUDIO_RETOUCH_WORKER", str(Path.home() / "ParsYa/sd/live/retouch_worker.py")))
+_FACES_WORKER = Path(os.getenv("STUDIO_FACES_WORKER", str(Path.home() / "ParsYa/sd/live/faces_worker.py")))
 _COMPOSE_WORKER = Path(os.getenv("STUDIO_COMPOSE_WORKER", str(Path.home() / "ParsYa/sd/live/compose_worker.py")))
 _retouch_lock = asyncio.Semaphore(2)
 _CUTOUT_WORKER = Path(os.getenv("STUDIO_CUTOUT_WORKER", str(Path.home() / "ParsYa/sd/live/cutout_worker.py")))
@@ -1511,6 +1523,26 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
             raise HTTPException(status_code=413, detail="Картинка слишком большая")
         return raw
 
+    @router.post("/photo/faces")
+    async def photo_faces_api(p: PhotoFacesIn, principal: dict = Depends(principal_dep)):
+        uid(principal)
+        raw = _photo_raw(p.image)
+        if not _CUTOUT_PY.exists() or not _FACES_WORKER.exists():
+            raise HTTPException(status_code=503, detail="Поиск лиц не установлен на сервере")
+        async with _retouch_lock:
+            proc = await asyncio.create_subprocess_exec(str(_CUTOUT_PY), str(_FACES_WORKER), stdin=asyncio.subprocess.PIPE,
+                                                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            try:
+                out, _err = await asyncio.wait_for(proc.communicate(raw), 30)
+            except asyncio.TimeoutError as exc:
+                proc.kill()
+                raise HTTPException(status_code=504, detail="Поиск лиц занял слишком долго") from exc
+        try:
+            faces = json.loads(out)
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail="Не удалось найти лица") from exc
+        return {"faces": faces}
+
     @router.post("/photo/cutout")
     async def photo_cutout_api(p: PhotoCutoutIn, principal: dict = Depends(principal_dep)):
         uid(principal)
@@ -1739,6 +1771,26 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
         if j.get("status") == "done":
             out["images"] = ["data:image/png;base64," + b for b in j.get("results") or []]
         return out
+
+    @router.post("/photo/ai-retouch")
+    async def photo_ai_retouch_api(p: PhotoAIRetouchIn, principal: dict = Depends(principal_dep)):
+        """Ретушь нейросетью на своей видеокарте (без внешних ИИ). Статус — GET /ai/character/{id}."""
+        user_id = uid(principal)
+        raw = _photo_raw(p.image)
+        url, hdr = _sd()
+        try:
+            async with httpx.AsyncClient(timeout=30) as c:
+                r = await c.post(f"{url}/jobs", headers=hdr, json={"image": base64.b64encode(raw).decode(), "style": "retouch", "variants": 1,
+                                 "desc": json.dumps({"level": p.level, "keep": round(p.keep, 2), "amount": round(p.amount, 2)})})
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=503, detail="Видеокарта сейчас недоступна — попробуйте позже") from exc
+        if r.status_code == 429:
+            raise HTTPException(status_code=429, detail="Очередь заполнена — попробуйте через несколько минут")
+        if r.status_code != 200:
+            raise HTTPException(status_code=502, detail="Генератор не принял задание")
+        j = r.json()
+        char_jobs[j["id"]] = user_id
+        return {"id": j["id"], "position": j.get("position", 0)}
 
     @router.post("/ai/critique")
     async def ai_critique(p: AICritiqueIn, principal: dict = Depends(principal_dep)):
