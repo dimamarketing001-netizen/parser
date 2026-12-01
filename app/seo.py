@@ -632,9 +632,10 @@ def parse_import(filename: str, data: bytes) -> dict[str, Any]:
     for r in sheets["Ключи"][1:]:
         r = list(r) + [None] * 12
         ph = norm_phrase(r[0])
-        if not ph:
-            continue
         code = str(r[2] or "").strip()
+        # примечания внизу листа («вывод: …», «источник: …») — не ключи: у ключа есть кластер или частота
+        if not ph or len(ph) > 120 or (not code and to_int(r[1]) is None and to_int(r[7]) is None):
+            continue
         tags = [t for t in (str(r[3] or "").strip(), str(r[5] or "").strip()) if t]
         keywords.append({"phrase": ph, "cluster": code, "target_url": cl.get(code, {}).get("url", ""),
                          "priority": cl.get(code, {}).get("priority", "P2"), "freq_broad": to_int(r[1]),
