@@ -4,7 +4,7 @@
   примеры внешних ссылок (до 100 за запрос), история общего числа ссылок (LINKS_TOTAL_COUNT), битые внутренние
   ссылки. «Битые входящие» API не отдаёт — считаем сами: внешняя ссылка ведёт на нашу страницу с кодом ≥ 400.
 * Доноры конкурентов — адаптеры BacklinkProvider:
-    - mentions: Search API (синхронно) — "домен" -site:домен и бренд без домена → страницы-кандидаты,
+    - mentions: Search API (синхронно) — "домен" ~~ site:домен и бренд ~~ site:домен (оператор -site: Search API игнорирует) → страницы-кандидаты,
       краулер проверяет, есть ли на них ссылка на конкурента;
     - платный API (Ahrefs / Majestic / Serpstat) — подключается ключом (пока не настроен);
     - Common Crawl (граф хостов, WAT) — квартальная пакетная задача (в плане).
@@ -381,7 +381,7 @@ async def check_backlinks(path: Path, pid: int, target: str = "ours", limit: int
 
 
 async def scan_competitors(path: Path, pid: int, depth: int = 50, verify: bool = True) -> dict[str, Any]:
-    """Доноры конкурентов через упоминания: Search API ("домен" -site:домен; бренд -site:домен) → краулер проверяет ссылку."""
+    """Доноры конкурентов через упоминания: Search API ("домен" ~~ site:домен; бренд ~~ site:домен) → краулер проверяет ссылку."""
     with closing(seo.connect(path)) as c:
         p = c.execute("SELECT * FROM seo_projects WHERE id=?", (pid,)).fetchone()
         st = seo.get_settings(c, pid, reveal=True)
@@ -398,7 +398,7 @@ async def scan_competitors(path: Path, pid: int, depth: int = 50, verify: bool =
     cands: dict[tuple[str, str], str] = {}
     for d in comps:
         label = d.split(".")[0]
-        for q in (f'"{d}" -site:{d}', f'{label} -site:{d}'):
+        for q in (f'"{d}" ~~ site:{d}', f'{label} ~~ site:{d}'):
             with closing(seo.connect(path)) as c:
                 left = seo.budget_left(c, pid)
             if left is not None and left < unit:
