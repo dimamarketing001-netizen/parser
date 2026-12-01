@@ -208,6 +208,23 @@ class PhotoSeriesIn(BaseModel):
     only_look: bool = False
 
 
+class PhotoUpscaleIn(BaseModel):
+    image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
+    scale: int = Field(default=2, ge=2, le=4)
+    mix: float = Field(default=0.6, ge=0, le=1)
+
+
+class PhotoDocIn(BaseModel):
+    image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
+    fmt: str = Field(default="35x45", pattern="^(35x45|30x40|40x60|us)$")
+    sheet: bool = False
+
+
+class PhotoRelightIn(BaseModel):
+    image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
+    params: dict[str, float] = Field(default_factory=dict, max_length=8)
+
+
 class PhotoBgIn(BaseModel):
     image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
     bg: str | None = Field(default=None, max_length=MAX_IMAGE_BYTES * 2)
@@ -766,6 +783,8 @@ _ERASE_WORKER = Path(os.getenv("STUDIO_ERASE_WORKER", str(Path.home() / "ParsYa/
 _erase_lock = asyncio.Semaphore(1)
 _SERIES_WORKER = Path(os.getenv("STUDIO_SERIES_WORKER", str(Path.home() / "ParsYa/sd/live/series_worker.py")))
 _series_lock = asyncio.Semaphore(2)
+_DOC_WORKER = Path(os.getenv("STUDIO_DOC_WORKER", str(Path.home() / "ParsYa/sd/live/doc_worker.py")))
+_RELIGHT_WORKER = Path(os.getenv("STUDIO_RELIGHT_WORKER", str(Path.home() / "ParsYa/sd/live/relight_worker.py")))
 _FACES_WORKER = Path(os.getenv("STUDIO_FACES_WORKER", str(Path.home() / "ParsYa/sd/live/faces_worker.py")))
 _COMPOSE_WORKER = Path(os.getenv("STUDIO_COMPOSE_WORKER", str(Path.home() / "ParsYa/sd/live/compose_worker.py")))
 _retouch_lock = asyncio.Semaphore(2)
@@ -1584,6 +1603,52 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
         except ValueError as exc:
             raise HTTPException(status_code=502, detail="Не удалось обработать кадр") from exc
 
+    @router.post("/photo/document")
+    async def photo_document_api(p: PhotoDocIn, principal: dict = Depends(principal_dep)):
+        """Кадр на документы: лицо и цвет не меняются."""
+        uid(principal)
+        raw = _photo_raw(p.image)
+        if not _CUTOUT_PY.exists() or not _DOC_WORKER.exists():
+            raise HTTPException(status_code=503, detail="Фото на документы не установлено на сервере")
+        async with _retouch_lock:
+            proc = await asyncio.create_subprocess_exec(str(_CUTOUT_PY), str(_DOC_WORKER), stdin=asyncio.subprocess.PIPE,
+                                                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            try:
+                out, _err = await asyncio.wait_for(proc.communicate(json.dumps({"image": base64.b64encode(raw).decode(), "fmt": p.fmt, "sheet": p.sheet}).encode()), 75)
+            except asyncio.TimeoutError as exc:
+                proc.kill()
+                raise HTTPException(status_code=504, detail="Обработка заняла слишком долго") from exc
+        try:
+            r = json.loads(out)
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail="Не удалось обработать фото") from exc
+        if not r.get("image"):
+            raise HTTPException(status_code=422, detail=(r.get("warn") or ["Не удалось обработать фото"])[0])
+        return {"data_url": "data:image/jpeg;base64," + r["image"], **{k: r.get(k) for k in ("warn", "size", "count", "head", "eyes")}}
+
+    @router.post("/photo/relight")
+    async def photo_relight_api(p: PhotoRelightIn, principal: dict = Depends(principal_dep)):
+        """«Свет на лице»: глубина нейросетью на своём сервере (CPU)."""
+        uid(principal)
+        raw = _photo_raw(p.image)
+        if not _CUTOUT_PY.exists() or not _RELIGHT_WORKER.exists():
+            raise HTTPException(status_code=503, detail="«Свет на лице» не установлен на сервере")
+        payload = json.dumps({**p.params, "image": base64.b64encode(raw).decode()}).encode()
+        async with _erase_lock:  # тяжёлые по памяти задачи — по одной
+            proc = await asyncio.create_subprocess_exec(str(_CUTOUT_PY), str(_RELIGHT_WORKER), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                                                        stderr=asyncio.subprocess.PIPE, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
+            try:
+                out, _err = await asyncio.wait_for(proc.communicate(payload), 90)
+            except asyncio.TimeoutError as exc:
+                proc.kill()
+                raise HTTPException(status_code=504, detail="Обработка заняла слишком долго") from exc
+        if proc.returncode == 3:
+            raise HTTPException(status_code=422, detail="Лицо не найдено")
+        if proc.returncode != 0 or out[:3] not in (b"\xff\xd8\xff", b"\x89PN"):
+            raise HTTPException(status_code=502, detail="Не удалось изменить свет")
+        mime = "image/png" if out[:1] == b"\x89" else "image/jpeg"
+        return {"data_url": f"data:{mime};base64," + base64.b64encode(out).decode()}
+
     @router.post("/photo/faces")
     async def photo_faces_api(p: PhotoFacesIn, principal: dict = Depends(principal_dep)):
         uid(principal)
@@ -1843,6 +1908,26 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
             async with httpx.AsyncClient(timeout=30) as c:
                 r = await c.post(f"{url}/jobs", headers=hdr, json={"image": base64.b64encode(raw).decode(), "style": "retouch", "variants": 1,
                                  "desc": json.dumps({"level": p.level, "keep": round(p.keep, 2), "amount": round(p.amount, 2)})})
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=503, detail="Видеокарта сейчас недоступна — попробуйте позже") from exc
+        if r.status_code == 429:
+            raise HTTPException(status_code=429, detail="Очередь заполнена — попробуйте через несколько минут")
+        if r.status_code != 200:
+            raise HTTPException(status_code=502, detail="Генератор не принял задание")
+        j = r.json()
+        char_jobs[j["id"]] = user_id
+        return {"id": j["id"], "position": j.get("position", 0)}
+
+    @router.post("/photo/ai-upscale")
+    async def photo_ai_upscale_api(p: PhotoUpscaleIn, principal: dict = Depends(principal_dep)):
+        """Увеличение нейросетью на своей видеокарте. Статус — GET /ai/character/{id}."""
+        user_id = uid(principal)
+        raw = _photo_raw(p.image)
+        url, hdr = _sd()
+        try:
+            async with httpx.AsyncClient(timeout=30) as c:
+                r = await c.post(f"{url}/jobs", headers=hdr, json={"image": base64.b64encode(raw).decode(), "style": "upscale", "variants": 1,
+                                 "desc": json.dumps({"scale": 4 if p.scale == 4 else 2, "mix": round(p.mix, 2)})})
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=503, detail="Видеокарта сейчас недоступна — попробуйте позже") from exc
         if r.status_code == 429:
