@@ -91,7 +91,7 @@ def test_expand_frequencies_gap_clusters_api(monkeypatch):
 
         async def top(self, phrase, regions=None, num=50):
             return {"totalCount": "81", "results": [{"phrase": phrase, "count": "81"}, {"phrase": "виджет колесо фортуны", "count": "62"}],
-                    "associations": [{"phrase": "рулетка для сайта", "count": "429"}]}
+                    "associations": [{"phrase": "колесо фортуны рулетка", "count": "429"}, {"phrase": "шины фортуна", "count": "178"}]}
 
         async def frequencies(self, phrase, regions=None):
             return 81, 10, 8
@@ -103,30 +103,30 @@ def test_expand_frequencies_gap_clusters_api(monkeypatch):
         c.execute("INSERT INTO seo_minus(project_id,word) VALUES(?,?)", (pid, "промокод"))
         c.commit()
     res = asyncio.run(sem.run_expand(SEO_DB, pid, ["колесо фортуны"], tails=False))
-    assert res["added"] == 4                                   # «… онлайн», сам запрос, «виджет…», «рулетка…»; промокод — минус
+    assert res["added"] == 4                                   # «… онлайн», сам запрос, «виджет…», «…рулетка»; промокод — минус
     pool = client.get(f"/api/v1/seo/projects/{pid}/pool", headers=VIEWER).json()["rows"]
     phrases = {r["phrase"]: r for r in pool}
-    assert "колесо фортуны промокод" not in phrases and phrases["рулетка для сайта"]["freq_broad"] == 429
+    assert "колесо фортуны промокод" not in phrases and "шины фортуна" not in phrases and phrases["колесо фортуны рулетка"]["freq_broad"] == 429
     assert "wordstat" in phrases["виджет колесо фортуны"]["source"]
     ids = [r["id"] for r in pool]
     fr = asyncio.run(sem.run_frequencies(SEO_DB, pid, ids[:2], [225]))
     assert fr["done"] == 2 and fr["cost"] == round(2 * 3 * 20 / 1000, 2)
     with closing(seo.connect(SEO_DB)) as c:
         assert seo.month_spent(c, pid) == round(res["cost"] + fr["cost"], 2)
-        # выдача: «виджет…» — конкурент в ТОП, нас нет; «рулетка…» — мы на 2, конкурент на 1
+        # выдача: «виджет…» — конкурент в ТОП, нас нет; «…рулетка» — мы на 2, конкурент на 1
         kw = {r["phrase"]: r["id"] for r in pool}
         base = ["https://comp.ru/w", "https://a.ru/", "https://b.ru/", "https://c.ru/", "https://d.ru/"]
         _snap(c, kw["виджет колесо фортуны"], "2026-12-01", base)
         _snap(c, kw["колесо фортуны"], "2026-12-01", base[:4] + ["https://e.ru/"])
-        _snap(c, kw["рулетка для сайта"], "2026-12-01", ["https://comp.ru/r", "https://sem-test.ru/r", "https://x.ru/", "https://y.ru/"])
+        _snap(c, kw["колесо фортуны рулетка"], "2026-12-01", ["https://comp.ru/r", "https://sem-test.ru/r", "https://x.ru/", "https://y.ru/"])
         c.commit()
     g = client.get(f"/api/v1/seo/projects/{pid}/gap", headers=VIEWER).json()
     gap_phr = [r["phrase"] for r in g["rows"]]
-    assert "виджет колесо фортуны" in gap_phr and "колесо фортуны" in gap_phr and "рулетка для сайта" not in gap_phr
+    assert "виджет колесо фортуны" in gap_phr and "колесо фортуны" in gap_phr and "колесо фортуны рулетка" not in gap_phr
     assert g["domains"][0]["domain"] == "comp.ru" and g["domains"][0]["queries"] == 3 and g["domains"][0]["competitor"]
     cl = client.get(f"/api/v1/seo/projects/{pid}/serp-clusters?threshold=4", headers=VIEWER).json()
     sizes = sorted(x["size"] for x in cl["clusters"])
-    assert sizes == [1, 2]                                     # «виджет…» + «колесо фортуны» (4 общих URL), «рулетка…» отдельно
+    assert sizes == [1, 2]                                     # «виджет…» + «колесо фортуны» (4 общих URL), «…рулетка» отдельно
     big = next(x for x in cl["clusters"] if x["size"] == 2)
     assert big["main"] == "колесо фортуны" or big["main"] == "виджет колесо фортуны"
     assert client.post(f"/api/v1/seo/projects/{pid}/serp-clusters/apply", headers=VIEWER, json={}).status_code == 403

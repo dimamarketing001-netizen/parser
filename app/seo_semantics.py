@@ -47,6 +47,12 @@ TAILS = [""] + list("абвгдежзиклмнопрстуфхцчшэюя") + 
 CRAWL_UA = "Mozilla/5.0 (compatible; SEO-TopAnalyzer/1.0; internal)"
 CRAWL_MAX_BYTES = 3_000_000
 STOP_POS = {"PREP", "CONJ", "PRCL", "INTJ", "NPRO", "PRED", "NUMR"}
+# служебные и общие слова, которые pymorphy относит к знаменательным частям речи — в LSI не нужны
+STOP_LEMMAS = set("""быть мочь который каждый свой весь этот тот такой один раз также еще уже очень если или как так это
+можно нужно другой самый наш ваш его ее их сам иметь стать есть хотеть год день время человек вид часть
+какой любой многий некоторый всякий иной данный ряд случай сейчас здесь там тут где когда потом затем просто
+лишь только более менее около после перед между через без для при про над под из от до ваше наше
+очень например вообще именно вполне почти совсем всегда никогда снова опять сразу""".split())
 WORD_RE = re.compile(r"[a-zа-яё][a-zа-яё\-]*", re.I)
 
 _sem_locks: dict[int, asyncio.Lock] = {}
@@ -134,7 +140,8 @@ def lemma(word: str) -> tuple[str, bool]:
         res = (w, len(w) < 3)
     else:
         p = morph().parse(w)[0]
-        res = (p.normal_form.replace("ё", "е"), (p.tag.POS in STOP_POS) or len(w) < 3)
+        nf = p.normal_form.replace("ё", "е")
+        res = (nf, (p.tag.POS in STOP_POS) or len(w) < 3 or nf in STOP_LEMMAS)
     if len(_lemma_cache) < 300_000:
         _lemma_cache[w] = res
     return res
@@ -142,6 +149,10 @@ def lemma(word: str) -> tuple[str, bool]:
 
 def tokens(text: str) -> list[str]:
     return WORD_RE.findall((text or "").lower())
+
+
+def content_lemmas(phrase: str) -> set[str]:
+    return {l for l, stop in (lemma(w) for w in tokens(phrase)) if not stop}
 
 
 def text_stats(text: str, key_phrase: str) -> dict[str, Any]:
@@ -519,8 +530,12 @@ async def run_expand(path: Path, pid: int, seeds: list[str], use_suggest: bool =
                     c.commit()
                 for x in j.get("results") or []:
                     add(x.get("phrase", ""), "wordstat", int(x["count"]) if str(x.get("count", "")).isdigit() else None)
+                seed_lem = content_lemmas(s)
+                need = 2 if len(seed_lem) >= 2 else 1
                 for x in j.get("associations") or []:
-                    add(x.get("phrase", ""), "wordstat-похожие", int(x["count"]) if str(x.get("count", "")).isdigit() else None)
+                    # «похожие» Wordstat бывают мусорными (шины, казино) — оставляем только с ≥2 общими значимыми леммами
+                    if len(content_lemmas(x.get("phrase", "")) & seed_lem) >= need:
+                        add(x.get("phrase", ""), "wordstat-похожие", int(x["count"]) if str(x.get("count", "")).isdigit() else None)
                 await asyncio.sleep(WORDSTAT_PAUSE)
         except (sp.SerpError, httpx.HTTPError) as exc:
             notes.append("Wordstat: " + str(exc)[:200])
