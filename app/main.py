@@ -5930,3 +5930,8 @@ app.include_router(_build_teams_router(public_api_principal, require_user_princi
 from .planner import build_router as _build_planner_router  # noqa: E402
 
 app.include_router(_build_planner_router(public_api_principal, require_user_principal, DATA_DIR, _teams_notify))
+
+# «SEO» ЛК (2026-12-01): позиции в Яндексе/Google через официальные API, конкуренты, видимость (app/seo.py).
+from .seo import build_router as _build_seo_router  # noqa: E402
+
+app.include_router(_build_seo_router(public_api_principal, require_user_principal, DATA_DIR, _teams_notify))
