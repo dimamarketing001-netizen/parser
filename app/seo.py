@@ -52,6 +52,8 @@ DEFAULTS: dict[str, Any] = {
     "price_yandex_deferred": sp.DEFAULT_PRICES["yandex_deferred"], "price_yandex_sync": sp.DEFAULT_PRICES["yandex_sync"],
     "price_xmlriver": sp.DEFAULT_PRICES["xmlriver"],
     "tg_bot_token": "", "tg_chat": "", "alert_drop": 3,
+    # этап 2: Wordstat API (GetTop, 20 ₽ / 1000 с НДС — aistudio.yandex.ru/docs/ru/search-api/pricing), кластеризация
+    "price_wordstat": 20.0, "cluster_threshold": 4, "cluster_method": "soft", "suggest_tails": True,
 }
 PRIORITIES = ("P1", "P2", "P3")
 
@@ -124,12 +126,24 @@ CREATE TABLE IF NOT EXISTS seo_settings (
     project_id INTEGER NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(project_id, key));
 CREATE TABLE IF NOT EXISTS seo_alerts (project_id INTEGER NOT NULL, date TEXT NOT NULL, sent_at REAL NOT NULL,
     text TEXT NOT NULL DEFAULT '', PRIMARY KEY(project_id, date));
+CREATE TABLE IF NOT EXISTS seo_api_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, api TEXT NOT NULL, units INTEGER NOT NULL DEFAULT 1,
+    cost REAL NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS seo_top_analysis (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL REFERENCES seo_projects(id) ON DELETE CASCADE,
+    cluster TEXT NOT NULL, keyword_id INTEGER, status TEXT NOT NULL DEFAULT 'running', target_words INTEGER,
+    result TEXT NOT NULL DEFAULT '{}', error TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, done_at REAL);
 """
 
 
 def init_db(path: Path) -> None:
     with closing(connect(path)) as c:
         c.executescript(SCHEMA)
+        cols = {r[1] for r in c.execute("PRAGMA table_info(seo_keywords)")}
+        if "kind" not in cols:   # этап 2: track — отслеживаем ежедневно, pool — кандидаты из подбора (подсказки, Wordstat)
+            c.execute("ALTER TABLE seo_keywords ADD COLUMN kind TEXT NOT NULL DEFAULT 'track'")
+        if "source" not in cols:
+            c.execute("ALTER TABLE seo_keywords ADD COLUMN source TEXT NOT NULL DEFAULT ''")
         c.commit()
 
 
@@ -241,13 +255,27 @@ def is_minus(phrase: str, words: list[str]) -> bool:
 
 
 def month_spent(c: sqlite3.Connection, pid: int | None = None) -> float:
+    """Расход за текущий месяц: выдача (снимки) + прочие вызовы API (Wordstat и т.п.)."""
     start = now_msk().replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
     q = "SELECT COALESCE(SUM(s.cost),0) FROM seo_snapshots s JOIN seo_keywords k ON k.id=s.keyword_id WHERE s.created_at>=?"
+    q2 = "SELECT COALESCE(SUM(cost),0) FROM seo_api_calls WHERE created_at>=?"
     args: list[Any] = [start]
     if pid is not None:
         q += " AND k.project_id=?"
+        q2 += " AND project_id=?"
         args.append(pid)
-    return round(float(c.execute(q, args).fetchone()[0]), 2)
+    return round(float(c.execute(q, args).fetchone()[0]) + float(c.execute(q2, args).fetchone()[0]), 2)
+
+
+def log_api_call(c: sqlite3.Connection, pid: int, api: str, cost: float, units: int = 1, note: str = "") -> None:
+    c.execute("INSERT INTO seo_api_calls(project_id,api,units,cost,note,created_at) VALUES(?,?,?,?,?,?)",
+              (pid, api, units, round(cost, 4), note[:300], time.time()))
+
+
+def budget_left(c: sqlite3.Connection, pid: int) -> float | None:
+    """Сколько ₽ ещё можно потратить в этом месяце (None — без лимита)."""
+    b = float(get_settings(c, pid)["budget_rub"] or 0)
+    return None if b <= 0 else round(b - month_spent(c, pid), 4)
 
 
 def price_of(settings: dict[str, Any], provider: str) -> float:
@@ -298,8 +326,10 @@ _locks: dict[int, asyncio.Lock] = {}
 
 
 async def collect(path: Path, pid: int, mode: str | None = None, kind: str = "manual",
-                  keyword_ids: list[int] | None = None, date: str | None = None) -> dict[str, Any]:
-    """Поставить съём выдачи по ключам проекта на дату (идемпотентно: что уже снято/в работе — пропускается)."""
+                  keyword_ids: list[int] | None = None, date: str | None = None, scope: str = "track",
+                  regions: list[int] | None = None) -> dict[str, Any]:
+    """Поставить съём выдачи по ключам проекта на дату (идемпотентно: что уже снято/в работе — пропускается).
+    scope: track — отслеживаемые ключи (ежедневно), pool — кандидаты из подбора (для gap-анализа, по кнопке)."""
     lock = _locks.setdefault(pid, asyncio.Lock())
     if lock.locked():
         return {"ok": False, "error": "Съём по проекту уже идёт"}
@@ -312,12 +342,12 @@ async def collect(path: Path, pid: int, mode: str | None = None, kind: str = "ma
             mode = mode or st["mode"]
             date = date or today()
             minus = minus_words(c, pid)
-            q = "SELECT * FROM seo_keywords WHERE project_id=? AND active=1"
-            kws = [k for k in c.execute(q, (pid,)).fetchall() if not is_minus(k["phrase"], minus)]
+            q = "SELECT * FROM seo_keywords WHERE project_id=? AND active=1 AND kind=?"
+            kws = [k for k in c.execute(q, (pid, scope)).fetchall() if not is_minus(k["phrase"], minus)]
             if keyword_ids:
                 kws = [k for k in kws if k["id"] in set(keyword_ids)]
             task = c.execute("INSERT INTO seo_tasks(project_id,kind,date,started_at,note) VALUES(?,?,?,?,?)",
-                             (pid, kind, date, time.time(), f"режим {mode}")).lastrowid
+                             (pid, kind if scope == "track" else "gap", date, time.time(), f"режим {mode}")).lastrowid
             c.commit()
             budget, spent = float(st["budget_rub"] or 0), month_spent(c, pid)   # бюджет — на проект
         sent = errors = skipped = 0
@@ -338,7 +368,7 @@ async def collect(path: Path, pid: int, mode: str | None = None, kind: str = "ma
                     errors += 1
                     continue
             unit = price_of(st, prov.name) / 1000
-            for region in regions_of(p):
+            for region in (regions or regions_of(p)):
                 for k in kws:
                     with closing(connect(path)) as c:
                         ex = c.execute("SELECT id, status FROM seo_snapshots WHERE keyword_id=? AND date=? AND engine=? "
@@ -430,8 +460,8 @@ def positions_table(c: sqlite3.Connection, pid: int, engine: str, region: int, d
     dates = [r[0] for r in c.execute(
         "SELECT DISTINCT date FROM seo_positions sp JOIN seo_keywords k ON k.id=sp.keyword_id "
         "WHERE k.project_id=? AND sp.engine=? AND sp.region=? ORDER BY date DESC LIMIT ?", (pid, engine, region, days))][::-1]
-    kws = c.execute("SELECT * FROM seo_keywords WHERE project_id=? ORDER BY priority, cluster, COALESCE(freq_exact,0) DESC, phrase",
-                    (pid,)).fetchall()
+    kws = c.execute("SELECT * FROM seo_keywords WHERE project_id=? AND kind='track' "
+                    "ORDER BY priority, cluster, COALESCE(freq_exact,0) DESC, phrase", (pid,)).fetchall()
     pos: dict[tuple[int, str], tuple[int | None, str]] = {}
     if dates:
         marks = ",".join("?" * len(dates))
@@ -460,7 +490,7 @@ def positions_table(c: sqlite3.Connection, pid: int, engine: str, region: int, d
 
 def visibility_series(c: sqlite3.Connection, pid: int, engine: str, region: int, days: int) -> dict[str, Any]:
     doms = project_domains(c, pid)
-    kws = {k["id"]: k for k in c.execute("SELECT id, freq_exact, active FROM seo_keywords WHERE project_id=?", (pid,))}
+    kws = {k["id"]: k for k in c.execute("SELECT id, freq_exact, active FROM seo_keywords WHERE project_id=? AND kind='track'", (pid,))}
     dates = [r[0] for r in c.execute(
         "SELECT DISTINCT date FROM seo_positions sp JOIN seo_keywords k ON k.id=sp.keyword_id "
         "WHERE k.project_id=? AND sp.engine=? AND sp.region=? ORDER BY date DESC LIMIT ?", (pid, engine, region, days))][::-1]
@@ -519,7 +549,7 @@ def build_alerts(c: sqlite3.Connection, pid: int, date: str) -> list[str]:
             q = ("SELECT k.phrase, k.priority, a.position np, a.url nu, b.position op, b.url ou FROM seo_keywords k "
                  "JOIN seo_positions a ON a.keyword_id=k.id AND a.domain=? AND a.engine=? AND a.region=? AND a.date=? "
                  "JOIN seo_positions b ON b.keyword_id=k.id AND b.domain=? AND b.engine=? AND b.region=? AND b.date=? "
-                 "WHERE k.project_id=?")
+                 "WHERE k.project_id=? AND k.kind='track'")
             tag = f"{'Я' if engine == 'yandex' else 'G'}·{region}"
             for r in c.execute(q, (p["domain"], engine, region, date, p["domain"], engine, region, prev, pid)):
                 np_, op = r["np"], r["op"]
@@ -656,7 +686,9 @@ def parse_import(filename: str, data: bytes) -> dict[str, Any]:
     return {"keywords": keywords, "clusters": clusters, "minus": minus, "serp": serp}
 
 
-def apply_import(c: sqlite3.Connection, pid: int, parsed: dict[str, Any], serp_date: str = "", serp_region: int = 213) -> dict[str, int]:
+def apply_import(c: sqlite3.Connection, pid: int, parsed: dict[str, Any], serp_date: str = "", serp_region: int = 213,
+                 kind: str = "track", source: str = "") -> dict[str, int]:
+    """kind=track — ключ отслеживается (кандидат из пула переводится в отслеживаемые); kind=pool — только в пул."""
     n = {"keywords": 0, "updated": 0, "clusters": 0, "minus": 0, "serp": 0}
     for cl in parsed.get("clusters", []):
         c.execute("INSERT INTO seo_clusters(project_id,code,name,url,priority) VALUES(?,?,?,?,?) ON CONFLICT(project_id,code) "
@@ -671,11 +703,14 @@ def apply_import(c: sqlite3.Connection, pid: int, parsed: dict[str, Any], serp_d
             c.execute("UPDATE seo_keywords SET cluster=COALESCE(NULLIF(?,''),cluster), target_url=COALESCE(NULLIF(?,''),target_url), "
                       "priority=COALESCE(NULLIF(?,''),priority), tags=?, freq_broad=COALESCE(?,freq_broad), "
                       "freq_phrase=COALESCE(?,freq_phrase), freq_exact=COALESCE(?,freq_exact) WHERE id=?", (*vals, ex["id"]))
+            if kind == "track":
+                c.execute("UPDATE seo_keywords SET kind='track' WHERE id=?", (ex["id"],))
             kid = ex["id"]
             n["updated"] += 1
         else:
             kid = c.execute("INSERT INTO seo_keywords(project_id,phrase,cluster,target_url,priority,tags,freq_broad,freq_phrase,"
-                            "freq_exact,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (pid, k["phrase"], *vals, time.time())).lastrowid
+                            "freq_exact,created_at,kind,source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (pid, k["phrase"], *vals, time.time(), kind, k.get("source") or source)).lastrowid
             n["keywords"] += 1
         if any(k.get(x) is not None for x in ("freq_broad", "freq_phrase", "freq_exact")):
             c.execute("INSERT OR REPLACE INTO seo_frequency(keyword_id,date,region,broad,phrase,exact,source) VALUES(?,?,?,?,?,?,?)",
@@ -703,6 +738,13 @@ def apply_import(c: sqlite3.Connection, pid: int, parsed: dict[str, Any], serp_d
             save_result(c, sid, res)
             n["serp"] += 1
     return n
+
+
+def disposition(filename: str) -> dict[str, str]:
+    """Content-Disposition для любого имени (кириллица — по RFC 5987, ASCII-запасное имя рядом)."""
+    from urllib.parse import quote
+    ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "-", filename).strip("-") or "export"
+    return {"Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"}
 
 
 def export_bytes(rows: list[list[Any]], fmt: str, sheet: str = "Lasso SEO") -> tuple[bytes, str, str]:
@@ -796,7 +838,8 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
 
     def project_out(c: sqlite3.Connection, p: sqlite3.Row) -> dict[str, Any]:
         d = dict(p)
-        d["keywords"] = c.execute("SELECT COUNT(*) FROM seo_keywords WHERE project_id=?", (p["id"],)).fetchone()[0]
+        d["keywords"] = c.execute("SELECT COUNT(*) FROM seo_keywords WHERE project_id=? AND kind='track'", (p["id"],)).fetchone()[0]
+        d["pool"] = c.execute("SELECT COUNT(*) FROM seo_keywords WHERE project_id=? AND kind='pool'", (p["id"],)).fetchone()[0]
         d["competitors"] = [dict(r) for r in c.execute("SELECT * FROM seo_competitors WHERE project_id=? ORDER BY id", (p["id"],))]
         d["clusters"] = [dict(r) for r in c.execute("SELECT * FROM seo_clusters WHERE project_id=? ORDER BY code", (p["id"],))]
         d["last_date"] = c.execute("SELECT MAX(sp.date) FROM seo_positions sp JOIN seo_keywords k ON k.id=sp.keyword_id "
@@ -873,7 +916,8 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
             proj(c, pid)
             minus = minus_words(c, pid)
             rows = []
-            for k in c.execute("SELECT * FROM seo_keywords WHERE project_id=? ORDER BY cluster, COALESCE(freq_exact,0) DESC", (pid,)):
+            for k in c.execute("SELECT * FROM seo_keywords WHERE project_id=? AND kind='track' "
+                               "ORDER BY cluster, COALESCE(freq_exact,0) DESC", (pid,)):
                 d = dict(k)
                 d["tags"] = json.loads(d["tags"] or "[]")
                 d["minus_hit"] = is_minus(k["phrase"], minus)
@@ -981,7 +1025,7 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
                 raise HTTPException(status_code=422, detail="view: positions | visibility | keywords | tasks")
         body, ctype, ext = export_bytes(rows, "csv" if fmt == "csv" else "xlsx", view)
         fname = f"seo-{p['domain']}-{view}-{today()}.{ext}"
-        return Response(body, media_type=ctype, headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+        return Response(body, media_type=ctype, headers=disposition(fname))
 
     # --- настройки, съём, журнал
     @router.get("/projects/{pid}/settings")
@@ -1050,6 +1094,10 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
                 raise HTTPException(status_code=404, detail="Снимок не найден")
             return {**{k: s[k] for k in s.keys() if k != "raw"},
                     "items": [dict(r) for r in c.execute("SELECT * FROM seo_results WHERE snapshot_id=? ORDER BY position", (sid,))]}
+
+    # этап 2: подбор запросов, gap-анализ, кластеризация, анализ ТОП и ТЗ (app/seo_semantics.py)
+    from . import seo_semantics
+    seo_semantics.register(router, path, principal_dep, user, editor, proj)
 
     async def scheduler() -> None:
         await asyncio.sleep(30)
