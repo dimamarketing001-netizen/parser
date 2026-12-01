@@ -174,6 +174,24 @@ class RemoveBgIn(BaseModel):
     image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
 
 
+class PhotoRetouchIn(BaseModel):
+    image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
+    preset: str = Field(default="natural", max_length=20)
+    params: dict[str, float] = Field(default_factory=dict, max_length=20)
+
+
+class PhotoCutoutIn(BaseModel):
+    image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
+    fine: bool = False
+
+
+class PhotoBgIn(BaseModel):
+    image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
+    bg: str | None = Field(default=None, max_length=MAX_IMAGE_BYTES * 2)
+    studio: str = Field(default="grey", max_length=20)
+    params: dict[str, float] = Field(default_factory=dict, max_length=12)
+
+
 class RenameIn(BaseModel):
     name: str = Field(min_length=1, max_length=200)
 
@@ -720,16 +738,61 @@ _rembg_lock = asyncio.Semaphore(1)
 
 
 _CUTOUT_PY = Path(os.getenv("STUDIO_CUTOUT_PYTHON", str(Path.home() / "ParsYa/.venv-sd/bin/python")))
+_RETOUCH_WORKER = Path(os.getenv("STUDIO_RETOUCH_WORKER", str(Path.home() / "ParsYa/sd/live/retouch_worker.py")))
+_COMPOSE_WORKER = Path(os.getenv("STUDIO_COMPOSE_WORKER", str(Path.home() / "ParsYa/sd/live/compose_worker.py")))
+_retouch_lock = asyncio.Semaphore(2)
 _CUTOUT_WORKER = Path(os.getenv("STUDIO_CUTOUT_WORKER", str(Path.home() / "ParsYa/sd/live/cutout_worker.py")))
 
 
-async def _cutout_ai(raw: bytes) -> bytes | None:
+async def photo_retouch(raw: bytes, preset: str, params: dict[str, float]) -> tuple[bytes, dict]:
+    """Ретушь портрета отдельным процессом (CPU, 1–3 с): лицо не перерисовывается."""
+    if not _CUTOUT_PY.exists() or not _RETOUCH_WORKER.exists():
+        raise HTTPException(status_code=503, detail="Ретушь не установлена на сервере")
+    async with _retouch_lock:
+        proc = await asyncio.create_subprocess_exec(str(_CUTOUT_PY), str(_RETOUCH_WORKER), json.dumps({"preset": preset, **params}),
+                                                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(raw), 60)
+        except asyncio.TimeoutError as exc:
+            proc.kill()
+            raise HTTPException(status_code=504, detail="Ретушь заняла слишком долго — попробуйте фото поменьше") from exc
+    if proc.returncode != 0 or out[:3] not in (b"\xff\xd8\xff", b"\x89PN"):
+        raise HTTPException(status_code=502, detail="Не удалось обработать фото")
+    info: dict = {}
+    for line in reversed(err.decode(errors="replace").splitlines()):
+        if line.startswith("{"):
+            try:
+                info = json.loads(line)
+            except ValueError:
+                pass
+            break
+    return out, info
+
+
+async def photo_background(payload: dict) -> bytes:
+    """Смена фона с подгонкой света отдельным процессом (CPU, 2–3 с)."""
+    if not _CUTOUT_PY.exists() or not _COMPOSE_WORKER.exists():
+        raise HTTPException(status_code=503, detail="Смена фона не установлена на сервере")
+    async with _retouch_lock:
+        proc = await asyncio.create_subprocess_exec(str(_CUTOUT_PY), str(_COMPOSE_WORKER), stdin=asyncio.subprocess.PIPE,
+                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        try:
+            out, _err = await asyncio.wait_for(proc.communicate(json.dumps(payload).encode()), 60)
+        except asyncio.TimeoutError as exc:
+            proc.kill()
+            raise HTTPException(status_code=504, detail="Смена фона заняла слишком долго") from exc
+    if proc.returncode != 0 or out[:3] != b"\xff\xd8\xff":
+        raise HTTPException(status_code=502, detail="Не удалось сменить фон")
+    return out
+
+
+async def _cutout_ai(raw: bytes, *args: str) -> bytes | None:
     """BiRefNet (видеокарта, если она свободна). None — не вышло: вызывающий берёт прежний rembg."""
     if not _CUTOUT_PY.exists() or not _CUTOUT_WORKER.exists():
         return None
     proc = None
     try:
-        proc = await asyncio.create_subprocess_exec(str(_CUTOUT_PY), str(_CUTOUT_WORKER), "portrait", stdin=asyncio.subprocess.PIPE,
+        proc = await asyncio.create_subprocess_exec(str(_CUTOUT_PY), str(_CUTOUT_WORKER), *(args or ("portrait",)), stdin=asyncio.subprocess.PIPE,
                                                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         out, _err = await asyncio.wait_for(proc.communicate(raw), 80)
     except (asyncio.TimeoutError, OSError):
@@ -1423,6 +1486,48 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
             except UnicodeDecodeError:
                 text = raw.decode("cp1251", "replace")
         return {"text": text, "content_type": ctype, "bytes": len(raw)}
+
+    @router.post("/photo/retouch")
+    async def photo_retouch_api(p: PhotoRetouchIn, principal: dict = Depends(principal_dep)):
+        uid(principal)
+        _mime, b64 = _data_url_parts(p.image)
+        try:
+            raw = base64.b64decode(b64)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Картинка повреждена") from exc
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="Картинка слишком большая")
+        out, info = await photo_retouch(raw, p.preset, p.params)
+        mime = "image/png" if out[:1] == b"\x89" else "image/jpeg"
+        return {"data_url": f"data:{mime};base64," + base64.b64encode(out).decode(), "faces": info.get("faces", 0), "spots": info.get("spots", 0)}
+
+    def _photo_raw(data_url: str) -> bytes:
+        _mime, b64 = _data_url_parts(data_url)
+        try:
+            raw = base64.b64decode(b64)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Картинка повреждена") from exc
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="Картинка слишком большая")
+        return raw
+
+    @router.post("/photo/cutout")
+    async def photo_cutout_api(p: PhotoCutoutIn, principal: dict = Depends(principal_dep)):
+        uid(principal)
+        raw = _photo_raw(p.image)
+        async with _rembg_lock:
+            out = await _cutout_ai(raw, "matting" if p.fine else "portrait", "full")
+        if not out:
+            raise HTTPException(status_code=503, detail="Сервер занят рисованием — попробуйте вырезать фон через несколько минут")
+        return {"data_url": "data:image/png;base64," + base64.b64encode(out).decode()}
+
+    @router.post("/photo/background")
+    async def photo_background_api(p: PhotoBgIn, principal: dict = Depends(principal_dep)):
+        uid(principal)
+        d = {**p.params, "fg": base64.b64encode(_photo_raw(p.image)).decode(), "studio": p.studio,
+             "bg": base64.b64encode(_photo_raw(p.bg)).decode() if p.bg else None}
+        out = await photo_background(d)
+        return {"data_url": "data:image/jpeg;base64," + base64.b64encode(out).decode()}
 
     @router.post("/remove-bg")
     async def remove_bg(p: RemoveBgIn, principal: dict = Depends(principal_dep)):
