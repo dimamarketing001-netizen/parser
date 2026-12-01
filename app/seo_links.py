@@ -38,6 +38,9 @@ WM_BASE = "https://api.webmaster.yandex.net/v4"
 WM_PAGE = 100
 WM_MAX = 3000                  # столько примеров ссылок забираем за синхронизацию
 CHECK_PAUSE = 0.4
+CHECK_PARALLEL = 8             # проверок донорских страниц одновременно (разные сайты)
+CHECK_TIMEOUT = 12             # секунд на страницу донора
+MENTIONS_PER_COMP = 40         # страниц-кандидатов на конкурента
 EXACT_LIMIT = 0.25             # доля точных анкоров, выше которой — предупреждение
 GENERIC_ANCHORS = {"здесь", "тут", "сайт", "ссылка", "подробнее", "читать", "далее", "перейти", "источник", "click", "here",
                    "link", "more", "по ссылке", "на сайте", "этот сайт", "по этой ссылке", "узнать больше", "читать далее", "источник:"}
@@ -71,6 +74,19 @@ def init_links(path: Path) -> None:
 
 
 # ---------- Вебмастер ----------
+def reg_domain(host: str) -> str:
+    """Регистрируемый домен: последние 2 метки (3 — для зон вида msk.ru / com.ru / spb.ru)."""
+    parts = sp.norm_host(host).split(".")
+    if len(parts) >= 3 and ".".join(parts[-2:]) in {"msk.ru", "spb.ru", "com.ru", "org.ru", "net.ru", "pp.ru", "co.uk", "com.ua"}:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def same_site(host: str, domain: str) -> bool:
+    """Хост — тот же сайт, что домен (сам домен, его поддомены или соседние поддомены одного регистрируемого домена)."""
+    return sp.domain_match(host, domain) or reg_domain(host) == reg_domain(domain)
+
+
 class WebmasterError(RuntimeError):
     pass
 
@@ -192,7 +208,7 @@ async def check_link(cl: httpx.AsyncClient, donor_url: str, target_domain: str, 
         return res
     res["robots_blocked"] = 0
     try:
-        r = await cl.get(donor_url, timeout=25, follow_redirects=True)
+        r = await cl.get(donor_url, timeout=CHECK_TIMEOUT, follow_redirects=True)
     except httpx.HTTPError as exc:
         res.update(status="lost", note=f"донор не ответил: {type(exc).__name__}")
         return res
@@ -414,23 +430,34 @@ async def scan_competitors(path: Path, pid: int, depth: int = 50, verify: bool =
             with closing(seo.connect(path)) as c:
                 seo.log_api_call(c, pid, "yandex_sync", unit, 1, "упоминания: " + q)
                 c.commit()
+            per = sum(1 for k in cands if k[0] == d)
             for it in res.items:
-                if not sp.domain_match(it.domain, d) and not sp.domain_match(it.domain, p["domain"]):
+                if per >= MENTIONS_PER_COMP:
+                    break
+                if not same_site(it.domain, d) and not same_site(it.domain, p["domain"]) and (d, it.url) not in cands:
                     cands[(d, it.url)] = it.domain
+                    per += 1
             await asyncio.sleep(seo.SUBMIT_PAUSE)
     if verify and cands:
-        async with httpx.AsyncClient(headers={"User-Agent": sem.CRAWL_UA, "Accept-Language": "ru"}) as cl:
-            for (d, url) in list(cands)[:600]:
-                res = await check_link(cl, url, d)
-                if res["status"] == "live":
-                    found += 1
-                    with closing(seo.connect(path)) as c:
-                        upsert_backlink(c, pid, d, url, "", "mentions")
-                        c.execute("UPDATE seo_backlinks SET status='live', anchor=?, rel=?, http_code=?, noindex=?, robots_blocked=0, checked_at=? "
-                                  "WHERE project_id=? AND target_domain=? AND source_url=? AND target_url=''",
-                                  (res["anchor"], res["rel"], res["http_code"], res["noindex"], time.time(), pid, d, url[:1000]))
-                        c.commit()
-                await asyncio.sleep(CHECK_PAUSE)
+        sema = asyncio.Semaphore(CHECK_PARALLEL)
+
+        async def one(cl: httpx.AsyncClient, d: str, url: str) -> None:
+            nonlocal found
+            async with sema:
+                try:
+                    res = await asyncio.wait_for(check_link(cl, url, d), CHECK_TIMEOUT * 2)
+                except asyncio.TimeoutError:
+                    return
+            if res["status"] == "live":
+                found += 1
+                with closing(seo.connect(path)) as c:
+                    upsert_backlink(c, pid, d, url, "", "mentions")
+                    c.execute("UPDATE seo_backlinks SET status='live', anchor=?, rel=?, http_code=?, noindex=?, robots_blocked=0, checked_at=? "
+                              "WHERE project_id=? AND target_domain=? AND source_url=? AND target_url=''",
+                              (res["anchor"], res["rel"], res["http_code"], res["noindex"], time.time(), pid, d, url[:1000]))
+                    c.commit()
+        async with httpx.AsyncClient(headers={"User-Agent": sem.CRAWL_UA, "Accept-Language": "ru"}, timeout=CHECK_TIMEOUT) as cl:
+            await asyncio.gather(*(one(cl, d, url) for (d, url) in cands))
     with closing(seo.connect(path)) as c:
         sem._finish(c, task, calls, cost, 0, "; ".join(notes) or f"страниц-кандидатов {len(cands)}, со ссылкой на конкурента {found}")
     return {"ok": True, "queries": calls, "candidates": len(cands), "links": found, "cost": round(cost, 2)}
@@ -445,7 +472,7 @@ def opportunities(c: sqlite3.Connection, pid: int) -> list[dict[str, Any]]:
     agg: dict[str, dict[str, Any]] = {}
     for r in c.execute("SELECT * FROM seo_backlinks WHERE project_id=? AND target_domain!=? AND status='live'", (pid, p["domain"])):
         h = sp.norm_host(r["source_url"])
-        if h in ours:
+        if h in ours or same_site(h, r["target_domain"]) or same_site(h, p["domain"]):
             continue
         a = agg.setdefault(h, {"donor": h, "competitors": set(), "pages": set(), "follow": 0, "noindex": 0})
         a["competitors"].add(r["target_domain"])

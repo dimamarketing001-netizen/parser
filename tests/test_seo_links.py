@@ -47,6 +47,11 @@ def test_check_link_statuses():
     assert blocked["robots_blocked"] == 1 and blocked["status"] == "unknown"
 
 
+def test_same_site():
+    assert sl.same_site("sgrc.cyberosnova.ru", "152fz.cyberosnova.ru") and sl.same_site("www.game-lead.ru", "game-lead.ru")
+    assert not sl.same_site("yapl.ru", "game-lead.ru") and sl.reg_domain("a.b.msk.ru") == "b.msk.ru"
+
+
 def test_classify_anchor():
     phrases, lem = {"колесо фортуны для сайта"}, sem.content_lemmas("колесо фортуны для сайта")
     brand = {"lassox", "lasso"}
