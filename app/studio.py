@@ -517,7 +517,8 @@ for the main person: apparent gender and age group, skin tone (e.g. fair, olive,
 then clothing with colors, notable accessories, pose or action, and the setting in 2-4 words; add "black and white" if the photo is monochrome.
 Never name or guess who the person is. No quality words, no style words."""
 CHAR_STYLES = ("anime", "pixar", "comic", "toon", "oil", "watercolor", "pastel", "pencil", "sketch", "ink",
-               "knife", "glaze", "pointillism", "allaprima")
+               "knife", "glaze", "pointillism", "allaprima",
+               "rembrandt", "sargent", "vrubel", "cezanne", "impasto", "gouache", "monet", "mucha")
 
 
 def char_desc_clean(raw: Any) -> str:
@@ -718,11 +719,34 @@ _REMBG_WORKER = Path(__file__).resolve().parent.parent / "tools" / "rembg_worker
 _rembg_lock = asyncio.Semaphore(1)
 
 
+_CUTOUT_PY = Path(os.getenv("STUDIO_CUTOUT_PYTHON", str(Path.home() / "ParsYa/.venv-sd/bin/python")))
+_CUTOUT_WORKER = Path(os.getenv("STUDIO_CUTOUT_WORKER", str(Path.home() / "ParsYa/sd/live/cutout_worker.py")))
+
+
+async def _cutout_ai(raw: bytes) -> bytes | None:
+    """BiRefNet (видеокарта, если она свободна). None — не вышло: вызывающий берёт прежний rembg."""
+    if not _CUTOUT_PY.exists() or not _CUTOUT_WORKER.exists():
+        return None
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(str(_CUTOUT_PY), str(_CUTOUT_WORKER), "portrait", stdin=asyncio.subprocess.PIPE,
+                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        out, _err = await asyncio.wait_for(proc.communicate(raw), 80)
+    except (asyncio.TimeoutError, OSError):
+        if proc and proc.returncode is None:
+            proc.kill()
+        return None
+    return out if proc.returncode == 0 and out.startswith(b"\x89PNG") else None
+
+
 async def remove_background(raw: bytes) -> bytes:
-    """Фон вырезает rembg (модель isnet-general-use) в отдельном окружении — по одной задаче за раз."""
+    """Фон: BiRefNet, запасной — rembg (isnet-general-use), оба отдельными процессами, по одной задаче за раз. Предел nginx — 120 с."""
     if not _REMBG_PY.exists():
         raise HTTPException(status_code=503, detail="Удаление фона не установлено на сервере")
     async with _rembg_lock:
+        ai = await _cutout_ai(raw)
+        if ai:
+            return ai
         proc = await asyncio.create_subprocess_exec(str(_REMBG_PY), str(_REMBG_WORKER), os.getenv("STUDIO_REMBG_MODEL", "isnet-general-use"),
                                                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         try:
