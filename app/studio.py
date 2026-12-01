@@ -201,6 +201,13 @@ class PhotoEraseIn(BaseModel):
     mask: str = Field(min_length=50, max_length=4_000_000)
 
 
+class PhotoSeriesIn(BaseModel):
+    image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
+    preset: str = Field(default="natural", max_length=20)
+    ref: dict | None = None
+    only_look: bool = False
+
+
 class PhotoBgIn(BaseModel):
     image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
     bg: str | None = Field(default=None, max_length=MAX_IMAGE_BYTES * 2)
@@ -757,6 +764,8 @@ _CUTOUT_PY = Path(os.getenv("STUDIO_CUTOUT_PYTHON", str(Path.home() / "ParsYa/.v
 _RETOUCH_WORKER = Path(os.getenv("STUDIO_RETOUCH_WORKER", str(Path.home() / "ParsYa/sd/live/retouch_worker.py")))
 _ERASE_WORKER = Path(os.getenv("STUDIO_ERASE_WORKER", str(Path.home() / "ParsYa/sd/live/erase_worker.py")))
 _erase_lock = asyncio.Semaphore(1)
+_SERIES_WORKER = Path(os.getenv("STUDIO_SERIES_WORKER", str(Path.home() / "ParsYa/sd/live/series_worker.py")))
+_series_lock = asyncio.Semaphore(2)
 _FACES_WORKER = Path(os.getenv("STUDIO_FACES_WORKER", str(Path.home() / "ParsYa/sd/live/faces_worker.py")))
 _COMPOSE_WORKER = Path(os.getenv("STUDIO_COMPOSE_WORKER", str(Path.home() / "ParsYa/sd/live/compose_worker.py")))
 _retouch_lock = asyncio.Semaphore(2)
@@ -1551,6 +1560,29 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
         if proc.returncode != 0 or out[:4] != b"\x89PNG":
             raise HTTPException(status_code=502, detail="Не удалось убрать")
         return {"data_url": "data:image/png;base64," + base64.b64encode(out).decode()}
+
+    @router.post("/photo/series")
+    async def photo_series_api(p: PhotoSeriesIn, principal: dict = Depends(principal_dep)):
+        """Один кадр серии: отбор, единый цвет, ретушь. Сервер ничего не хранит."""
+        uid(principal)
+        raw = _photo_raw(p.image)
+        if not _CUTOUT_PY.exists() or not _SERIES_WORKER.exists():
+            raise HTTPException(status_code=503, detail="Обработка серии не установлена на сервере")
+        payload = json.dumps({"image": base64.b64encode(raw).decode(), "preset": p.preset, "ref": p.ref, "only_look": p.only_look}).encode()
+        async with _series_lock:
+            proc = await asyncio.create_subprocess_exec(str(_CUTOUT_PY), str(_SERIES_WORKER), stdin=asyncio.subprocess.PIPE,
+                                                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            try:
+                out, _err = await asyncio.wait_for(proc.communicate(payload), 80)
+            except asyncio.TimeoutError as exc:
+                proc.kill()
+                raise HTTPException(status_code=504, detail="Кадр обрабатывался слишком долго") from exc
+        if proc.returncode != 0:
+            raise HTTPException(status_code=422, detail="Файл не читается")
+        try:
+            return json.loads(out)
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail="Не удалось обработать кадр") from exc
 
     @router.post("/photo/faces")
     async def photo_faces_api(p: PhotoFacesIn, principal: dict = Depends(principal_dep)):
