@@ -43,7 +43,7 @@ SUBMIT_PAUSE = 1.1                     # Search API: 1 запрос в секу�
 DEFERRED_WINDOW = (0, 6)               # часы МСК, когда принимаются отложенные запросы
 OP_TTL_HOURS = 12                      # столько живут результаты отложенных запросов
 EDIT_ROLES = ("superuser", "admin")
-SECRET_KEYS = ("yc_api_key", "xmlriver_key", "tg_bot_token")
+SECRET_KEYS = ("yc_api_key", "xmlriver_key", "tg_bot_token", "wm_token")
 DEFAULTS: dict[str, Any] = {
     "provider": "yandex",              # yandex | xmlriver
     "mode": "deferred",                # deferred (25 ₽/1000, ночью) | sync (480 ₽/1000, сразу)
@@ -54,6 +54,8 @@ DEFAULTS: dict[str, Any] = {
     "tg_bot_token": "", "tg_chat": "", "alert_drop": 3,
     # этап 2: Wordstat API (GetTop, 20 ₽ / 1000 с НДС — aistudio.yandex.ru/docs/ru/search-api/pricing), кластеризация
     "price_wordstat": 20.0, "cluster_threshold": 4, "cluster_method": "soft", "suggest_tails": True,
+    # этап 3: ссылки — OAuth-токен Вебмастера (webmaster:hostinfo), бренд для анкоров, проверка индексации доноров
+    "wm_token": "", "brand_terms": "", "links_idx_check": False, "links_daily": True,
 }
 PRIORITIES = ("P1", "P2", "P3")
 
@@ -1098,6 +1100,9 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
     # этап 2: подбор запросов, gap-анализ, кластеризация, анализ ТОП и ТЗ (app/seo_semantics.py)
     from . import seo_semantics
     seo_semantics.register(router, path, principal_dep, user, editor, proj)
+    # этап 3: ссылочный профиль (app/seo_links.py)
+    from . import seo_links
+    seo_links.register(router, path, principal_dep, user, editor, proj, notify)
 
     async def scheduler() -> None:
         await asyncio.sleep(30)
@@ -1117,6 +1122,12 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
                     await collect(path, pid, None, "daily")
                 for p in projects:
                     await maybe_alert(path, p["id"], today(), notify)
+                if now_msk().hour >= 7:   # ссылки — днём: Вебмастер и проверка размещений, раз в сутки
+                    for p in projects:
+                        with closing(connect(path)) as c:
+                            on = get_settings(c, p["id"])["links_daily"]
+                        if on:
+                            await seo_links.daily(path, p["id"], notify)
             except Exception as exc:  # noqa: BLE001
                 print(f"[seo] планировщик: {type(exc).__name__}: {exc}", flush=True)
             await asyncio.sleep(POLL_SECONDS)
