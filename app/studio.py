@@ -196,6 +196,11 @@ class PhotoFacesIn(BaseModel):
     image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
 
 
+class PhotoEraseIn(BaseModel):
+    image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
+    mask: str = Field(min_length=50, max_length=4_000_000)
+
+
 class PhotoBgIn(BaseModel):
     image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
     bg: str | None = Field(default=None, max_length=MAX_IMAGE_BYTES * 2)
@@ -750,6 +755,8 @@ _rembg_lock = asyncio.Semaphore(1)
 
 _CUTOUT_PY = Path(os.getenv("STUDIO_CUTOUT_PYTHON", str(Path.home() / "ParsYa/.venv-sd/bin/python")))
 _RETOUCH_WORKER = Path(os.getenv("STUDIO_RETOUCH_WORKER", str(Path.home() / "ParsYa/sd/live/retouch_worker.py")))
+_ERASE_WORKER = Path(os.getenv("STUDIO_ERASE_WORKER", str(Path.home() / "ParsYa/sd/live/erase_worker.py")))
+_erase_lock = asyncio.Semaphore(1)
 _FACES_WORKER = Path(os.getenv("STUDIO_FACES_WORKER", str(Path.home() / "ParsYa/sd/live/faces_worker.py")))
 _COMPOSE_WORKER = Path(os.getenv("STUDIO_COMPOSE_WORKER", str(Path.home() / "ParsYa/sd/live/compose_worker.py")))
 _retouch_lock = asyncio.Semaphore(2)
@@ -1522,6 +1529,28 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
         if len(raw) > MAX_IMAGE_BYTES:
             raise HTTPException(status_code=413, detail="Картинка слишком большая")
         return raw
+
+    @router.post("/photo/erase")
+    async def photo_erase_api(p: PhotoEraseIn, principal: dict = Depends(principal_dep)):
+        """«Убрать лишнее» нейросетью LaMa на своём сервере (CPU)."""
+        uid(principal)
+        raw, mask = _photo_raw(p.image), _photo_raw(p.mask)
+        if not _CUTOUT_PY.exists() or not _ERASE_WORKER.exists():
+            raise HTTPException(status_code=503, detail="Кисть не установлена на сервере")
+        payload = json.dumps({"image": base64.b64encode(raw).decode(), "mask": base64.b64encode(mask).decode()}).encode()
+        async with _erase_lock:
+            proc = await asyncio.create_subprocess_exec(str(_CUTOUT_PY), str(_ERASE_WORKER), stdin=asyncio.subprocess.PIPE,
+                                                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            try:
+                out, _err = await asyncio.wait_for(proc.communicate(payload), 105)
+            except asyncio.TimeoutError as exc:
+                proc.kill()
+                raise HTTPException(status_code=504, detail="Слишком много за один раз — уберите по частям") from exc
+        if proc.returncode in (3, 4):
+            raise HTTPException(status_code=422, detail="Ничего не закрашено" if proc.returncode == 3 else "Закрашено больше половины фото")
+        if proc.returncode != 0 or out[:4] != b"\x89PNG":
+            raise HTTPException(status_code=502, detail="Не удалось убрать")
+        return {"data_url": "data:image/png;base64," + base64.b64encode(out).decode()}
 
     @router.post("/photo/faces")
     async def photo_faces_api(p: PhotoFacesIn, principal: dict = Depends(principal_dep)):
