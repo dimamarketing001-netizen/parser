@@ -409,7 +409,8 @@ def season_stats(series: list[tuple[str, int]]) -> dict[str, Any]:
         last3 = sum(v for _, v in series[-3:])
         prev3 = sum(v for _, v in series[-15:-12])
         yoy = round(100 * (last3 - prev3) / prev3) if prev3 else None
-    return {"seasonal": amp >= 1.4 and prof[low] > 0 and prof[peak] / prof[low] >= 2, "peak_month": peak, "low_month": low,
+    # при частоте в единицы запросов колебания — шум, а не сезонность: нужно ≥ 30 запросов в месяц в среднем
+    return {"seasonal": mean >= 30 and amp >= 1.4 and prof[low] > 0 and prof[peak] / prof[low] >= 2, "peak_month": peak, "low_month": low,
             "amplitude": amp, "avg": round(mean), "yoy": yoy, "months": len(vals)}
 
 
