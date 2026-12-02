@@ -43,7 +43,7 @@ SUBMIT_PAUSE = 1.1                     # Search API: 1 запрос в секу�
 DEFERRED_WINDOW = (0, 6)               # часы МСК, когда принимаются отложенные запросы
 OP_TTL_HOURS = 12                      # столько живут результаты отложенных запросов
 EDIT_ROLES = ("superuser", "admin")
-SECRET_KEYS = ("yc_api_key", "xmlriver_key", "tg_bot_token", "wm_token", "metrika_token")
+SECRET_KEYS = ("yc_api_key", "xmlriver_key", "tg_bot_token", "wm_token", "metrika_token", "oauth_client_secret", "oauth_refresh")
 DEFAULTS: dict[str, Any] = {
     "provider": "yandex",              # yandex | xmlriver
     "mode": "deferred",                # deferred (25 ₽/1000, ночью) | sync (480 ₽/1000, сразу)
@@ -58,6 +58,9 @@ DEFAULTS: dict[str, Any] = {
     "wm_token": "", "brand_terms": "", "links_idx_check": False, "links_daily": True,
     # этап 4: отчёты — Метрика (OAuth metrika:read, счётчик, ID целей через запятую), недельный отчёт (0 — понедельник)
     "metrika_token": "", "metrika_counter": "", "metrika_goals": "", "report_enabled": True, "report_weekday": 0, "report_hour": 9,
+    # Яндекс ID из ЛК (app/seo_oauth.py): приложение — у project_id=0, токен и срок — у проекта
+    "oauth_client_id": "", "oauth_client_secret": "", "oauth_refresh": "", "oauth_expires_at": 0.0, "oauth_login": "",
+    "oauth_connected_at": 0.0,
 }
 PRIORITIES = ("P1", "P2", "P3")
 
@@ -1115,6 +1118,9 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
     # этап 4: дашборд, Вебмастер, Метрика, недельный отчёт (app/seo_reports.py)
     from . import seo_reports
     seo_reports.register(router, path, principal_dep, user, editor, proj, notify)
+    # подключение Яндекс ID из ЛК: токены Вебмастера и Метрики (app/seo_oauth.py)
+    from . import seo_oauth
+    seo_oauth.register(router, path, principal_dep, user, editor, proj, notify)
 
     async def step(name: str, coro: Any, timeout: float) -> Any:
         """Шаг планировщика с таймаутом и логом: зависший шаг не останавливает весь цикл (2026-12-02)."""

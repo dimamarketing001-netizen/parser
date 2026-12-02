@@ -364,9 +364,16 @@ async def daily(path: Path, pid: int, notify: Callable | None = None) -> None:
     with closing(seo.connect(path)) as c:
         if c.execute("SELECT 1 FROM seo_tasks WHERE project_id=? AND kind='reports_daily' AND date=?", (pid, seo.today())).fetchone():
             return
-        st = seo.get_settings(c, pid, reveal=True)
         task = sem._task(c, pid, "reports_daily", "ежедневно: Вебмастер, Метрика, отчёт")
     notes = []
+    try:   # токен Яндекс ID из ЛК — продлить заранее
+        from . import seo_oauth
+        if await seo_oauth.refresh_if_needed(path, pid):
+            notes.append("токен Яндекс ID продлён")
+    except Exception as exc:  # noqa: BLE001
+        notes.append(f"продление токена: {str(exc)[:150]}")
+    with closing(seo.connect(path)) as c:
+        st = seo.get_settings(c, pid, reveal=True)
     if st.get("wm_token"):
         try:
             r = await sync_webmaster_stats(path, pid)
