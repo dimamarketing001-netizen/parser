@@ -220,8 +220,37 @@ def test_alerts():
     assert "«ключ п3» вышел из ТОП-10: 8 → нет в ТОП" in text
 
 
+def test_alerts_wait_for_running_collection():
+    pid = _project("alerts-run", "alerts-run.ru")
+    with closing(seo.connect(SEO_DB)) as c:
+        kid = c.execute("INSERT INTO seo_keywords(project_id,phrase,created_at) VALUES(?,?,?)", (pid, "к", time.time())).lastrowid
+        c.execute("INSERT INTO seo_snapshots(keyword_id,date,engine,region,device,provider,status,created_at) "
+                  "VALUES(?,?,'yandex',213,'desktop','yandex_sync','done',?)", (kid, seo.today(), time.time()))
+        tid = c.execute("INSERT INTO seo_tasks(project_id,kind,date,started_at) VALUES(?,?,?,?)", (pid, "daily", seo.today(), time.time())).lastrowid
+        c.commit()
+    assert asyncio.run(seo.maybe_alert(SEO_DB, pid, seo.today(), None)) is False      # съём ещё идёт
+    with closing(seo.connect(SEO_DB)) as c:
+        c.execute("UPDATE seo_tasks SET finished_at=? WHERE id=?", (time.time(), tid))
+        c.commit()
+    assert asyncio.run(seo.maybe_alert(SEO_DB, pid, seo.today(), None)) is True
+
+
 def test_csv_import_generic():
     data = "Запрос;Кластер;Целевой URL;Приоритет\nвиджет колесо;K01;/w/;P1\n".encode("utf-8")
     parsed = seo.parse_import("keys.csv", data)
     assert parsed["keywords"][0] == {"phrase": "виджет колесо", "cluster": "K01", "target_url": "/w/", "priority": "P1",
                                      "freq_exact": None, "freq_phrase": None, "freq_broad": None}
+
+
+def test_visibility_skips_partial_days():
+    pid = _project("cover", "cover-test.ru")
+    with closing(seo.connect(SEO_DB)) as c:
+        ids = [c.execute("INSERT INTO seo_keywords(project_id,phrase,created_at) VALUES(?,?,?)", (pid, f"к{i}", time.time())).lastrowid for i in range(5)]
+        for kid in ids:   # полный съём
+            c.execute("INSERT INTO seo_positions(keyword_id,domain,date,engine,region,position,url) VALUES(?,?,?,?,?,?,?)",
+                      (kid, "cover-test.ru", "2026-12-02", "yandex", 213, 5, ""))
+        c.execute("INSERT INTO seo_positions(keyword_id,domain,date,engine,region,position,url) VALUES(?,?,?,?,?,?,?)",
+                  (ids[0], "cover-test.ru", "2026-12-01", "yandex", 213, 1, ""))   # пробный запрос по одному ключу
+        c.commit()
+        v = seo.visibility_series(c, pid, "yandex", 213, 30)
+    assert v["dates"] == ["2026-12-02"]
