@@ -60,7 +60,21 @@ def public_base(request: Request | None = None) -> str:
 
 def app_settings(c, reveal: bool = False) -> dict[str, Any]:
     st = seo.get_settings(c, APP, reveal=reveal)
-    return {"client_id": st.get("oauth_client_id") or "", "client_secret": st.get("oauth_client_secret") or ""}
+    return {"client_id": st.get("oauth_client_id") or "", "client_secret": st.get("oauth_client_secret") or "",
+            # code — у приложения Redirect URI https://oauth.yandex.ru/verification_code: Яндекс показывает код, его вставляют в ЛК;
+            # callback — Redirect URI на наш адрес, возврат в ЛК сам (2026-12-02)
+            "mode": st.get("oauth_mode") or "code"}
+
+
+async def connect_with_code(path: Path, pid: int, code: str, notify: Callable | None = None) -> dict[str, Any]:
+    """Обменять код (из callback или вставленный вручную) на токен, сохранить, запустить автопоиск и синхронизацию."""
+    with closing(seo.connect(path)) as c:
+        a = app_settings(c, reveal=True)
+    j = await exchange(a["client_id"], a["client_secret"], {"grant_type": "authorization_code", "code": code.strip()})
+    login = await yandex_login(j["access_token"])
+    save_token(path, pid, j, login)
+    seo._bg_tasks.add(asyncio.get_event_loop().create_task(after_connect(path, pid, j["access_token"], notify)))
+    return {"connected": True, "login": login}
 
 
 async def exchange(cid: str, secret: str, data: dict[str, str], http: httpx.AsyncClient | None = None) -> dict[str, Any]:
@@ -165,6 +179,11 @@ def save_token(path: Path, pid: int, j: dict[str, Any], login: str = "") -> None
 class AppIn(BaseModel):
     client_id: str = Field(min_length=10, max_length=64)
     client_secret: str = Field(default="", max_length=128)
+    mode: str = Field(default="code", pattern="^(code|callback)$")
+
+
+class CodeIn(BaseModel):
+    code: str = Field(min_length=4, max_length=64)
 
 
 def register(router: APIRouter, path: Path, principal_dep: Callable, user: Callable, editor: Callable, proj: Callable,
@@ -183,7 +202,8 @@ def register(router: APIRouter, path: Path, principal_dep: Callable, user: Calla
     def get_app(request: Request, principal: dict = Depends(need_user)):
         with closing(seo.connect(path)) as c:
             a = app_settings(c)
-        return {"client_id": a["client_id"], "has_secret": bool(a["client_secret"]),
+        return {"client_id": a["client_id"], "has_secret": bool(a["client_secret"]), "mode": a["mode"],
+                "verification_uri": "https://oauth.yandex.ru/verification_code",
                 "redirect_uri": public_base(request) + "/api/v1/seo/oauth/callback", "can_edit": principal.get("role") == "superuser",
                 "scopes": ["webmaster:hostinfo", "metrika:read"]}
 
@@ -192,7 +212,7 @@ def register(router: APIRouter, path: Path, principal_dep: Callable, user: Calla
         if principal.get("role") != "superuser":
             raise HTTPException(status_code=403, detail="Приложение Яндекс OAuth настраивает создатель")
         with closing(seo.connect(path)) as c:
-            data = {"oauth_client_id": body.client_id.strip()}
+            data = {"oauth_client_id": body.client_id.strip(), "oauth_mode": body.mode}
             if body.client_secret and not body.client_secret.startswith("••••"):
                 data["oauth_client_secret"] = body.client_secret.strip()
             seo.put_settings(c, APP, data)
@@ -222,9 +242,20 @@ def register(router: APIRouter, path: Path, principal_dep: Callable, user: Calla
             c.execute("INSERT INTO seo_oauth_states(state,project_id,user_id,created_at) VALUES(?,?,?,?)",
                       (state, pid, principal.get("user_id"), time.time()))
             c.commit()
-        q = {"response_type": "code", "client_id": a["client_id"], "state": state, "force_confirm": "yes",
-             "redirect_uri": public_base(request) + "/api/v1/seo/oauth/callback"}
-        return {"url": AUTHORIZE_URL + "?" + urlencode(q)}
+        q = {"response_type": "code", "client_id": a["client_id"], "state": state, "force_confirm": "yes"}
+        if a["mode"] == "callback":
+            q["redirect_uri"] = public_base(request) + "/api/v1/seo/oauth/callback"
+        # mode=code: redirect_uri не передаём — Яндекс берёт адрес приложения (verification_code) и показывает код
+        return {"url": AUTHORIZE_URL + "?" + urlencode(q), "mode": a["mode"]}
+
+    @router.post("/projects/{pid}/oauth/code")
+    async def paste_code(pid: int, body: CodeIn, principal: dict = Depends(need_editor)):
+        with closing(seo.connect(path)) as c:
+            proj(c, pid)
+            a = app_settings(c, reveal=True)
+        if not a["client_id"] or not a["client_secret"]:
+            raise HTTPException(status_code=422, detail="Не настроено приложение Яндекс OAuth")
+        return await connect_with_code(path, pid, body.code, notify)
 
     @router.get("/oauth/callback")
     async def callback(request: Request, code: str = "", state: str = "", error: str = "", error_description: str = ""):
@@ -239,13 +270,9 @@ def register(router: APIRouter, path: Path, principal_dep: Callable, user: Calla
         if error or not code:
             return RedirectResponse(lk + "&oauth=denied", status_code=303)
         try:
-            j = await exchange(a["client_id"], a["client_secret"], {"grant_type": "authorization_code", "code": code})
+            await connect_with_code(path, int(row["project_id"]), code, notify)
         except HTTPException:
             return RedirectResponse(lk + "&oauth=error", status_code=303)
-        login = await yandex_login(j["access_token"])
-        pid = int(row["project_id"])
-        save_token(path, pid, j, login)
-        seo._bg_tasks.add(asyncio.get_event_loop().create_task(after_connect(path, pid, j["access_token"], notify)))
         return RedirectResponse(lk + "&oauth=ok", status_code=303)
 
     @router.post("/projects/{pid}/oauth/disconnect")

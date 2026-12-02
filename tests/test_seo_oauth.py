@@ -14,7 +14,8 @@ def test_oauth_flow(monkeypatch):
     pid = T._project("oauth", "oauth-test.ru")
     assert client.post(f"/api/v1/seo/projects/{pid}/oauth/start", headers=ADMIN).status_code == 422      # приложения ещё нет
     assert client.put("/api/v1/seo/oauth/app", headers=VIEWER, json={"client_id": "a" * 32}).status_code == 403
-    r = client.put("/api/v1/seo/oauth/app", headers=ADMIN, json={"client_id": "cid0123456789abcdef", "client_secret": "sec0123456789"})
+    r = client.put("/api/v1/seo/oauth/app", headers=ADMIN, json={"client_id": "cid0123456789abcdef", "client_secret": "sec0123456789",
+                                                                  "mode": "callback"})
     assert r.status_code == 200 and r.json()["has_secret"] and r.json()["redirect_uri"].endswith("/api/v1/seo/oauth/callback")
     with closing(seo.connect(SEO_DB)) as c:
         raw = c.execute("SELECT value FROM seo_settings WHERE project_id=0 AND key='oauth_client_secret'").fetchone()[0]
@@ -62,6 +63,32 @@ def test_oauth_flow(monkeypatch):
     with closing(seo.connect(SEO_DB)) as c:
         assert seo.get_settings(c, pid, reveal=True)["wm_token"] == "y0_NEW"
     assert asyncio.run(so.refresh_if_needed(SEO_DB, pid)) is False      # теперь до истечения далеко
+
+
+def test_oauth_paste_code(monkeypatch):
+    """Приложение с Redirect URI verification_code: ссылка без redirect_uri, код вставляют в ЛК."""
+    pid = T._project("oauth-code", "oauth-code.ru")
+    client.put("/api/v1/seo/oauth/app", headers=ADMIN, json={"client_id": "cid0123456789abcdef", "client_secret": "••••", "mode": "code"})
+    r = client.post(f"/api/v1/seo/projects/{pid}/oauth/start", headers=ADMIN).json()
+    assert r["mode"] == "code" and "redirect_uri" not in parse_qs(urlsplit(r["url"]).query)
+    got = {}
+
+    async def fake_exchange(cid, secret, data, http=None):
+        got["data"] = data
+        return {"access_token": "y0_CODE", "expires_in": 31536000}
+
+    async def fake_login(token):
+        return ""
+
+    async def fake_after(path, pid_, token, notify=None):
+        got["after"] = token
+    monkeypatch.setattr(so, "exchange", fake_exchange)
+    monkeypatch.setattr(so, "yandex_login", fake_login)
+    monkeypatch.setattr(so, "after_connect", fake_after)
+    assert client.post(f"/api/v1/seo/projects/{pid}/oauth/code", headers=VIEWER, json={"code": "1234567"}).status_code == 403
+    res = client.post(f"/api/v1/seo/projects/{pid}/oauth/code", headers=ADMIN, json={"code": " 1234567 "}).json()
+    assert res["connected"] and got["data"] == {"grant_type": "authorization_code", "code": "1234567"}
+    assert client.get(f"/api/v1/seo/projects/{pid}/oauth", headers=VIEWER).json()["connected"]
 
 
 def test_autodetect_counter_and_goals(monkeypatch):

@@ -60,7 +60,7 @@ DEFAULTS: dict[str, Any] = {
     "metrika_token": "", "metrika_counter": "", "metrika_goals": "", "report_enabled": True, "report_weekday": 0, "report_hour": 9,
     # Яндекс ID из ЛК (app/seo_oauth.py): приложение — у project_id=0, токен и срок — у проекта
     "oauth_client_id": "", "oauth_client_secret": "", "oauth_refresh": "", "oauth_expires_at": 0.0, "oauth_login": "",
-    "oauth_connected_at": 0.0,
+    "oauth_connected_at": 0.0, "oauth_mode": "code",
 }
 PRIORITIES = ("P1", "P2", "P3")
 
