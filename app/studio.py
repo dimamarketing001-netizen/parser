@@ -225,6 +225,11 @@ class PhotoRelightIn(BaseModel):
     params: dict[str, float] = Field(default_factory=dict, max_length=8)
 
 
+class PhotoFlattenIn(BaseModel):
+    image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
+    detail: float = Field(default=0.5, ge=0, le=1)
+
+
 class PhotoBgIn(BaseModel):
     image: str = Field(min_length=50, max_length=MAX_IMAGE_BYTES * 2)
     bg: str | None = Field(default=None, max_length=MAX_IMAGE_BYTES * 2)
@@ -785,6 +790,7 @@ _SERIES_WORKER = Path(os.getenv("STUDIO_SERIES_WORKER", str(Path.home() / "ParsY
 _series_lock = asyncio.Semaphore(2)
 _DOC_WORKER = Path(os.getenv("STUDIO_DOC_WORKER", str(Path.home() / "ParsYa/sd/live/doc_worker.py")))
 _RELIGHT_WORKER = Path(os.getenv("STUDIO_RELIGHT_WORKER", str(Path.home() / "ParsYa/sd/live/relight_worker.py")))
+_FLATTEN_WORKER = Path(os.getenv("STUDIO_FLATTEN_WORKER", str(Path.home() / "ParsYa/sd/live/flatten_worker.py")))
 _FACES_WORKER = Path(os.getenv("STUDIO_FACES_WORKER", str(Path.home() / "ParsYa/sd/live/faces_worker.py")))
 _COMPOSE_WORKER = Path(os.getenv("STUDIO_COMPOSE_WORKER", str(Path.home() / "ParsYa/sd/live/compose_worker.py")))
 _retouch_lock = asyncio.Semaphore(2)
@@ -1648,6 +1654,25 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
             raise HTTPException(status_code=502, detail="Не удалось изменить свет")
         mime = "image/png" if out[:1] == b"\x89" else "image/jpeg"
         return {"data_url": f"data:{mime};base64," + base64.b64encode(out).decode()}
+
+    @router.post("/photo/flatten")
+    async def photo_flatten_api(p: PhotoFlattenIn, principal: dict = Depends(principal_dep)):
+        """ИИ-подготовка фото к вектору: плоские заливки по зонам (CPU)."""
+        uid(principal)
+        raw = _photo_raw(p.image)
+        if not _CUTOUT_PY.exists() or not _FLATTEN_WORKER.exists():
+            raise HTTPException(status_code=503, detail="Подготовка к вектору не установлена на сервере")
+        async with _retouch_lock:
+            proc = await asyncio.create_subprocess_exec(str(_CUTOUT_PY), str(_FLATTEN_WORKER), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                                                        stderr=asyncio.subprocess.PIPE)
+            try:
+                out, _err = await asyncio.wait_for(proc.communicate(json.dumps({"image": base64.b64encode(raw).decode(), "detail": p.detail}).encode()), 90)
+            except asyncio.TimeoutError as exc:
+                proc.kill()
+                raise HTTPException(status_code=504, detail="Обработка заняла слишком долго") from exc
+        if proc.returncode != 0 or out[:4] != b"\x89PNG":
+            raise HTTPException(status_code=502, detail="Не удалось подготовить фото")
+        return {"data_url": "data:image/png;base64," + base64.b64encode(out).decode()}
 
     @router.post("/photo/faces")
     async def photo_faces_api(p: PhotoFacesIn, principal: dict = Depends(principal_dep)):
