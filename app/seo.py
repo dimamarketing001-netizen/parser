@@ -43,7 +43,7 @@ SUBMIT_PAUSE = 1.1                     # Search API: 1 запрос в секу�
 DEFERRED_WINDOW = (0, 6)               # часы МСК, когда принимаются отложенные запросы
 OP_TTL_HOURS = 12                      # столько живут результаты отложенных запросов
 EDIT_ROLES = ("superuser", "admin")
-SECRET_KEYS = ("yc_api_key", "xmlriver_key", "tg_bot_token", "wm_token")
+SECRET_KEYS = ("yc_api_key", "xmlriver_key", "tg_bot_token", "wm_token", "metrika_token")
 DEFAULTS: dict[str, Any] = {
     "provider": "yandex",              # yandex | xmlriver
     "mode": "deferred",                # deferred (25 ₽/1000, ночью) | sync (480 ₽/1000, сразу)
@@ -56,6 +56,8 @@ DEFAULTS: dict[str, Any] = {
     "price_wordstat": 20.0, "cluster_threshold": 4, "cluster_method": "soft", "suggest_tails": True,
     # этап 3: ссылки — OAuth-токен Вебмастера (webmaster:hostinfo), бренд для анкоров, проверка индексации доноров
     "wm_token": "", "brand_terms": "", "links_idx_check": False, "links_daily": True,
+    # этап 4: отчёты — Метрика (OAuth metrika:read, счётчик, ID целей через запятую), недельный отчёт (0 — понедельник)
+    "metrika_token": "", "metrika_counter": "", "metrika_goals": "", "report_enabled": True, "report_weekday": 0, "report_hour": 9,
 }
 PRIORITIES = ("P1", "P2", "P3")
 
@@ -1106,6 +1108,9 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
     # этап 3: ссылочный профиль (app/seo_links.py)
     from . import seo_links
     seo_links.register(router, path, principal_dep, user, editor, proj, notify)
+    # этап 4: дашборд, Вебмастер, Метрика, недельный отчёт (app/seo_reports.py)
+    from . import seo_reports
+    seo_reports.register(router, path, principal_dep, user, editor, proj, notify)
 
     async def step(name: str, coro: Any, timeout: float) -> Any:
         """Шаг планировщика с таймаутом и логом: зависший шаг не останавливает весь цикл (2026-12-02)."""
@@ -1144,6 +1149,7 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
                             on = get_settings(c, p["id"])["links_daily"]
                         if on:
                             await step(f"ссылки проекта {p['id']}", seo_links.daily(path, p["id"], notify), 3600)
+                        await step(f"отчёты проекта {p['id']}", seo_reports.daily(path, p["id"], notify), 1800)
             except Exception as exc:  # noqa: BLE001
                 print(f"[seo] планировщик: {type(exc).__name__}: {exc}", flush=True)
             await asyncio.sleep(POLL_SECONDS)
