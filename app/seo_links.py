@@ -64,7 +64,161 @@ CREATE TABLE IF NOT EXISTS seo_link_placements (
     placed_at TEXT, status TEXT NOT NULL DEFAULT 'new', http_code INTEGER, rel TEXT NOT NULL DEFAULT '',
     found_anchor TEXT, noindex INTEGER, robots_blocked INTEGER, indexed INTEGER, checked_at REAL, note TEXT NOT NULL DEFAULT '',
     alerted INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS seo_donor_trust (project_id INTEGER NOT NULL REFERENCES seo_projects(id) ON DELETE CASCADE,
+    host TEXT NOT NULL, score INTEGER, label TEXT NOT NULL DEFAULT '', data TEXT NOT NULL DEFAULT '{}', checked_at REAL NOT NULL,
+    PRIMARY KEY(project_id, host));
 """
+# ---------- 15a. доверие к донору (аналог Checktrust по открытым признакам) ----------
+SPAM_RE = re.compile(r"(казино|casino|ставк[аи] на спорт|букмекер|1xbet|vavada|pin-?up|порно|porn|xxx|viagra|виагр|эскорт|"
+                     r"микрозайм|займ без|кредит без|ставки онлайн|слоты|slots|joycasino|азино)", re.I)
+SELL_RE = re.compile(r"(размещение статей|разместить статью|гостевой пост|прайс на размещение|купить ссылк|продажа ссылок|"
+                     r"sape|miralinks|gogetlinks|collaborator\.pro|размещение ссылок)", re.I)
+WAYBACK_CDX = "https://web.archive.org/cdx/search/cdx"
+
+
+def trust_score(f: dict[str, Any]) -> tuple[int, str, list[str]]:
+    """Оценка 0–100 по признакам: возраст, тематика, исходящие, спам, продажа ссылок, доступность, noindex."""
+    s, why = 50, []
+    age = f.get("age_years")
+    if age is None:
+        why.append("возраст неизвестен")
+    elif age >= 5:
+        s += 15
+        why.append(f"сайту {age} лет (+15)")
+    elif age >= 2:
+        s += 8
+        why.append(f"сайту {age} года (+8)")
+    elif age < 1:
+        s -= 10
+        why.append("сайт моложе года (−10)")
+    topic = float(f.get("topic") or 0)
+    s += round(25 * topic)
+    why.append(f"тематика совпадает на {round(100 * topic)} % (+{round(25 * topic)})")
+    out = int(f.get("out_hosts") or 0)
+    if out > 150:
+        s -= 30
+        why.append(f"{out} внешних доменов в ссылках на странице — похоже на линкопомойку (−30)")
+    elif out > 60:
+        s -= 15
+        why.append(f"{out} внешних доменов в ссылках (−15)")
+    elif out <= 20:
+        s += 5
+        why.append(f"мало исходящих ссылок ({out}) (+5)")
+    if int(f.get("spam") or 0) >= 2:
+        s -= 25
+        why.append("спам-тематика: казино, ставки, займы и т. п. (−25)")
+    if f.get("sells_links"):
+        s -= 10
+        why.append("на сайте продают размещение ссылок (−10)")
+    if f.get("http_error"):
+        s -= 30
+        why.append("донор отдаёт ошибку (−30)")
+    if f.get("noindex"):
+        s -= 10
+        why.append("страница закрыта noindex (−10)")
+    if f.get("https"):
+        s += 3
+    s = max(0, min(100, s))
+    return s, ("надёжный" if s >= 65 else "средний" if s >= 40 else "рискованный"), why
+
+
+async def wayback_age(cl: httpx.AsyncClient, host: str) -> float | None:
+    try:
+        r = await cl.get(WAYBACK_CDX, params={"url": host, "limit": 1, "output": "json", "fl": "timestamp"}, timeout=20)
+        rows = r.json() if r.status_code == 200 else []
+    except (httpx.HTTPError, ValueError):
+        return None
+    if len(rows) < 2 or not rows[1]:
+        return None
+    ts = str(rows[1][0])
+    try:
+        first = time.mktime(time.strptime(ts[:8], "%Y%m%d"))
+    except ValueError:
+        return None
+    return round((time.time() - first) / (365.25 * 86400), 1)
+
+
+async def check_donor(cl: httpx.AsyncClient, host: str, page_url: str, project_lemmas: set[str]) -> dict[str, Any]:
+    f: dict[str, Any] = {"host": host, "page": page_url}
+    url = page_url or f"https://{host}/"
+    try:
+        r = await cl.get(url, timeout=CHECK_TIMEOUT, follow_redirects=True)
+        f["http_code"] = r.status_code
+        f["https"] = str(r.url).startswith("https://")
+        f["http_error"] = r.status_code >= 400
+        html_text = r.text[:sem.CRAWL_MAX_BYTES] if r.status_code < 400 else ""
+    except httpx.HTTPError as exc:
+        f.update(http_error=True, error=type(exc).__name__)
+        html_text = ""
+    if html_text:
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html_text, "html.parser")
+        f["noindex"] = any("noindex" in (m.get("content") or "").lower()
+                           for m in soup.find_all("meta", attrs={"name": re.compile("^(robots|yandex)$", re.I)}))
+        hosts = set()
+        for a in soup.find_all("a", href=True):
+            h = urlsplit(urljoin(url, a["href"])).hostname or ""
+            if h and not same_site(h, host):
+                hosts.add(reg_domain(h))
+        f["out_hosts"] = len(hosts)
+        for t in soup(["script", "style", "noscript"]):
+            t.decompose()
+        text = " ".join(soup.get_text(" ").split())[:200_000]
+        lem = await asyncio.to_thread(lambda: {sem.lemma(w)[0] for w in sem.tokens(text)[:20000]})
+        f["topic"] = round(len(project_lemmas & lem) / len(project_lemmas), 2) if project_lemmas else 0
+        f["spam"] = len(set(m.lower() for m in SPAM_RE.findall(text)))
+        f["sells_links"] = bool(SELL_RE.search(text))
+    f["age_years"] = await wayback_age(cl, host)
+    score, label, why = trust_score(f)
+    return {**f, "score": score, "label": label, "why": why}
+
+
+async def run_trust(path: Path, pid: int, limit: int = 50, hosts: list[str] | None = None) -> dict[str, Any]:
+    """Доверие к донорам: возможности (доноры конкурентов) и наши доноры — по одной странице на хост."""
+    with closing(seo.connect(path)) as c:
+        p = c.execute("SELECT * FROM seo_projects WHERE id=?", (pid,)).fetchone()
+        cand: dict[str, str] = {}
+        for o in opportunities(c, pid):
+            cand.setdefault(o["donor"], o["pages"][0] if o["pages"] else "")
+        for r in c.execute("SELECT source_url FROM seo_backlinks WHERE project_id=? AND target_domain=?", (pid, p["domain"])):
+            cand.setdefault(sp.norm_host(r["source_url"]), r["source_url"])
+        for r in c.execute("SELECT donor_url FROM seo_link_placements WHERE project_id=?", (pid,)):
+            cand.setdefault(sp.norm_host(r["donor_url"]), r["donor_url"])
+        if hosts:
+            want = {sp.norm_host(h) for h in hosts}
+            cand = {h: u for h, u in cand.items() if h in want} or {h: "" for h in want}
+        fresh = {r["host"] for r in c.execute("SELECT host FROM seo_donor_trust WHERE project_id=? AND checked_at>?",
+                                               (pid, time.time() - 30 * 86400))}
+        todo = [(h, u) for h, u in cand.items() if hosts or h not in fresh][:max(1, limit)]
+        lem: set[str] = set()
+        for k in c.execute("SELECT phrase FROM seo_keywords WHERE project_id=? AND kind='track'", (pid,)):
+            lem |= sem.content_lemmas(k["phrase"])
+        task = sem._task(c, pid, "links_trust", f"доверие к донорам: {len(todo)}")
+    done = 0
+    sem_ = asyncio.Semaphore(CHECK_PARALLEL)
+    async with httpx.AsyncClient(headers={"User-Agent": sem.CRAWL_UA, "Accept-Language": "ru"}) as cl:
+        async def one(h: str, u: str) -> None:
+            nonlocal done
+            async with sem_:
+                res = await check_donor(cl, h, u, lem)
+                with closing(seo.connect(path)) as c:
+                    c.execute("INSERT OR REPLACE INTO seo_donor_trust(project_id,host,score,label,data,checked_at) VALUES(?,?,?,?,?,?)",
+                              (pid, h, res["score"], res["label"], json.dumps(res, ensure_ascii=False), time.time()))
+                    c.commit()
+                done += 1
+        await asyncio.gather(*(one(h, u) for h, u in todo))
+    with closing(seo.connect(path)) as c:
+        sem._finish(c, task, 0, 0, 0, f"оценено доноров: {done}")
+    return {"ok": True, "checked": done}
+
+
+def trust_map(c: sqlite3.Connection, pid: int) -> dict[str, dict[str, Any]]:
+    out = {}
+    for r in c.execute("SELECT * FROM seo_donor_trust WHERE project_id=?", (pid,)):
+        d = json.loads(r["data"] or "{}")
+        out[r["host"]] = {"score": r["score"], "label": r["label"], "why": d.get("why", []), "age_years": d.get("age_years"),
+                          "out_hosts": d.get("out_hosts"), "topic": d.get("topic"), "checked_at": r["checked_at"]}
+    return out
 
 
 def init_links(path: Path) -> None:
@@ -103,6 +257,22 @@ class Webmaster:
         cl = self._http or httpx.AsyncClient(timeout=40)
         try:
             r = await cl.get(WM_BASE + path, params=params, headers={"Authorization": f"OAuth {self.token}", "Accept": "application/json"})
+        finally:
+            if self._http is None:
+                await cl.aclose()
+        try:
+            j = r.json()
+        except ValueError:
+            j = {}
+        if r.status_code >= 400:
+            code = j.get("error_code") or r.status_code
+            raise WebmasterError(f"Вебмастер {code}: {j.get('error_message') or r.text[:200]}")
+        return j
+
+    async def post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        cl = self._http or httpx.AsyncClient(timeout=40)
+        try:
+            r = await cl.post(WM_BASE + path, json=body, headers={"Authorization": f"OAuth {self.token}", "Accept": "application/json"})
         finally:
             if self._http is None:
                 await cl.aclose()
@@ -556,6 +726,11 @@ class ScanIn(BaseModel):
     depth: int = Field(default=50, ge=10, le=100)
 
 
+class TrustIn(BaseModel):
+    limit: int = Field(default=50, ge=1, le=300)
+    hosts: list[str] = Field(default_factory=list, max_length=300)
+
+
 def register(router: APIRouter, path: Path, principal_dep: Callable, user: Callable, editor: Callable, proj: Callable,
              notify: Callable | None = None) -> None:
     init_links(path)
@@ -636,7 +811,23 @@ def register(router: APIRouter, path: Path, principal_dep: Callable, user: Calla
     def opps(pid: int, principal: dict = Depends(need_user)):
         with closing(seo.connect(path)) as c:
             proj(c, pid)
-            return {"rows": opportunities(c, pid)}
+            tm = trust_map(c, pid)
+            rows = opportunities(c, pid)
+            for r in rows:
+                r["trust"] = tm.get(r["donor"])
+            return {"rows": rows}
+
+    @router.get("/projects/{pid}/links/trust")
+    def get_trust(pid: int, principal: dict = Depends(need_user)):
+        with closing(seo.connect(path)) as c:
+            proj(c, pid)
+            return {"hosts": trust_map(c, pid)}
+
+    @router.post("/projects/{pid}/links/trust")
+    async def post_trust(pid: int, body: TrustIn, principal: dict = Depends(need_editor)):
+        with closing(seo.connect(path)) as c:
+            proj(c, pid)
+        return bg(pid, lambda: run_trust(path, pid, body.limit, body.hosts or None))
 
     @router.post("/projects/{pid}/links/sync")
     async def sync(pid: int, principal: dict = Depends(need_editor)):

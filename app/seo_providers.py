@@ -29,6 +29,10 @@ XMLRIVER_GOOGLE_URL = "https://xmlriver.com/search/xml"
 # Yandex Search API v2: синхронные 480 ₽, отложенные 25 ₽ — https://yandex.cloud/ru/docs/search-api/pricing (декабрь 2025)
 # XMLRiver: ≈300 ₽ (тариф 100 000 запросов за 30 000 ₽, toolfox.ru/services/s/xmlriver, январь 2026) — сверить на xmlriver.com
 DEFAULT_PRICES = {"yandex_deferred": 25.0, "yandex_sync": 480.0, "xmlriver": 300.0, "import": 0.0}
+# мобильная выдача Яндекса — поисковик «yandex_mobile»: тот же Search API с userAgent телефона
+MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) "
+             "Version/17.0 Mobile/15E148 Safari/604.1")
+ENGINE_NAMES = {"yandex": "Яндекс", "yandex_mobile": "Яндекс, телефон", "google": "Google"}
 
 # Доля кликов по позиции в органике Яндекса (усреднённая кривая; используется для взвешенной видимости).
 CTR_CURVE = {1: 0.28, 2: 0.15, 3: 0.11, 4: 0.08, 5: 0.065, 6: 0.05, 7: 0.04, 8: 0.035, 9: 0.03, 10: 0.025}
@@ -194,13 +198,16 @@ class YandexCloudSearch:
             return {"Authorization": key}
         return {"Authorization": f"Api-Key {key}"}
 
-    def body(self, query: str, region: int, depth: int) -> dict[str, Any]:
-        return {"query": {"searchType": "SEARCH_TYPE_RU", "queryText": query[:400], "familyMode": "FAMILY_MODE_NONE",
-                          "page": "0", "fixTypoMode": "FIX_TYPO_MODE_OFF"},
-                "sortSpec": {"sortMode": "SORT_MODE_BY_RELEVANCE", "sortOrder": "SORT_ORDER_DESC"},
-                "groupSpec": {"groupMode": "GROUP_MODE_DEEP", "groupsOnPage": str(max(1, min(int(depth), 100))), "docsInGroup": "1"},
-                "maxPassages": "1", "region": str(region), "l10n": "LOCALIZATION_RU", "folderId": self.folder_id,
-                "responseFormat": "FORMAT_XML"}
+    def body(self, query: str, region: int, depth: int, device: str = "desktop") -> dict[str, Any]:
+        b = {"query": {"searchType": "SEARCH_TYPE_RU", "queryText": query[:400], "familyMode": "FAMILY_MODE_NONE",
+                       "page": "0", "fixTypoMode": "FIX_TYPO_MODE_OFF"},
+             "sortSpec": {"sortMode": "SORT_MODE_BY_RELEVANCE", "sortOrder": "SORT_ORDER_DESC"},
+             "groupSpec": {"groupMode": "GROUP_MODE_DEEP", "groupsOnPage": str(max(1, min(int(depth), 100))), "docsInGroup": "1"},
+             "maxPassages": "1", "region": str(region), "l10n": "LOCALIZATION_RU", "folderId": self.folder_id,
+             "responseFormat": "FORMAT_XML"}
+        if device == "mobile":   # мобильная выдача: поле userAgent (проверено 02.12 — выдача отличается от десктопной)
+            b["userAgent"] = MOBILE_UA
+        return b
 
     async def _post(self, url: str, json_body: dict) -> dict:
         cl = self._http or httpx.AsyncClient(timeout=60)
@@ -222,11 +229,11 @@ class YandexCloudSearch:
 
     async def submit(self, query: str, region: int, depth: int, device: str = "desktop"):
         if self.deferred:
-            op = await self._post(YC_SEARCH_ASYNC_URL, self.body(query, region, depth))
+            op = await self._post(YC_SEARCH_ASYNC_URL, self.body(query, region, depth, device))
             if not op.get("id"):
                 raise SerpError(f"Search API не вернул id операции: {str(op)[:200]}")
             return op["id"], None
-        data = await self._post(YC_SEARCH_URL, self.body(query, region, depth))
+        data = await self._post(YC_SEARCH_URL, self.body(query, region, depth, device))
         return None, parse_yandex_xml(self.decode(data.get("rawData") or ""))
 
     async def fetch(self, ticket: str) -> SerpResult | None:

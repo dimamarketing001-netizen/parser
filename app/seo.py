@@ -61,6 +61,12 @@ DEFAULTS: dict[str, Any] = {
     # Яндекс ID из ЛК (app/seo_oauth.py): приложение — у project_id=0, токен и срок — у проекта
     "oauth_client_id": "", "oauth_client_secret": "", "oauth_refresh": "", "oauth_expires_at": 0.0, "oauth_login": "",
     "oauth_connected_at": 0.0, "oauth_mode": "code",
+    # этап 5 (02.12): аналитика, техаудит, White Label, ИИ-ответы, переобход
+    "auto_competitors": False,                 # раз в неделю добавлять в конкуренты домены из ТОП-10 ≥ 30 % ключей (до 3)
+    "audit_max_pages": 300, "watch_daily": True,
+    "wl_enabled": False, "wl_brand": "", "wl_logo": "", "wl_color": "#2563eb", "wl_footer": "", "wl_hide_spend": True,
+    "price_gen": 5080.0, "ai_prompts_max": 10, "ai_weekly": False,     # генеративный поиск: 5 080 ₽ / 1000 запросов
+    "recrawl_auto": False,
 }
 PRIORITIES = ("P1", "P2", "P3")
 
@@ -204,8 +210,8 @@ def put_settings(c: sqlite3.Connection, project_id: int, data: dict[str, Any]) -
             if v.startswith("••••"):          # маска из формы — секрет не меняем
                 continue
             v = enc(v.strip())
-        elif isinstance(DEFAULTS[k], bool):
-            v = bool(v)
+        elif isinstance(DEFAULTS[k], bool):   # из формы приходит "0"/"1" — bool("0") был бы True
+            v = v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on", "да")
         elif isinstance(DEFAULTS[k], (int, float)) and not isinstance(DEFAULTS[k], bool):
             v = type(DEFAULTS[k])(v)
         c.execute("INSERT INTO seo_settings(project_id,key,value) VALUES(?,?,?) "
@@ -243,7 +249,7 @@ def regions_of(p: sqlite3.Row | dict) -> list[int]:
 
 
 def engines_of(p: sqlite3.Row | dict) -> list[str]:
-    return [e for e in str(p["engines"]).replace(" ", "").split(",") if e in ("yandex", "google")] or ["yandex"]
+    return [e for e in str(p["engines"]).replace(" ", "").split(",") if e in sp.ENGINE_NAMES] or ["yandex"]
 
 
 def project_domains(c: sqlite3.Connection, pid: int) -> list[str]:
@@ -293,7 +299,7 @@ def make_provider(settings: dict[str, Any], engine: str, mode: str):
     """Провайдер выдачи по настройкам проекта (секреты — расшифрованные)."""
     if engine == "google":
         return sp.XmlRiverSerp(settings["xmlriver_user"], settings["xmlriver_key"], "google", settings.get("google_loc") or "")
-    if settings["provider"] == "xmlriver":
+    if settings["provider"] == "xmlriver":   # yandex и yandex_mobile (устройство передаётся в submit)
         return sp.XmlRiverSerp(settings["xmlriver_user"], settings["xmlriver_key"], "yandex")
     return sp.YandexCloudSearch(settings["yc_folder_id"], settings["yc_api_key"], deferred=(mode == "deferred"))
 
@@ -389,7 +395,8 @@ async def collect(path: Path, pid: int, mode: str | None = None, kind: str = "ma
                             errors += 1
                             break
                     try:
-                        ticket, res = await prov.submit(k["phrase"], region, int(p["depth"]), "desktop")
+                        ticket, res = await prov.submit(k["phrase"], region, int(p["depth"]),
+                                                        "mobile" if engine.endswith("_mobile") else "desktop")
                     except (sp.SerpError, httpx.HTTPError) as exc:
                         errors += 1
                         with closing(connect(path)) as c:
@@ -1121,6 +1128,10 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
     # подключение Яндекс ID из ЛК: токены Вебмастера и Метрики (app/seo_oauth.py)
     from . import seo_oauth
     seo_oauth.register(router, path, principal_dep, user, editor, proj, notify)
+    # этап 5: аналитика, сезонность, прогноз, задачи, ответы ИИ (app/seo_insights.py); техаудит, изменения, переобход (app/seo_audit.py)
+    from . import seo_insights, seo_audit
+    seo_insights.register(router, path, principal_dep, user, editor, proj, notify)
+    seo_audit.register(router, path, principal_dep, user, editor, proj, notify)
 
     async def step(name: str, coro: Any, timeout: float) -> Any:
         """Шаг планировщика с таймаутом и логом: зависший шаг не останавливает весь цикл (2026-12-02)."""
@@ -1160,6 +1171,7 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
                         if on:
                             await step(f"ссылки проекта {p['id']}", seo_links.daily(path, p["id"], notify), 3600)
                         await step(f"отчёты проекта {p['id']}", seo_reports.daily(path, p["id"], notify), 1800)
+                        await step(f"сайт проекта {p['id']}", seo_audit.daily(path, p["id"], notify), 1800)
             except Exception as exc:  # noqa: BLE001
                 print(f"[seo] планировщик: {type(exc).__name__}: {exc}", flush=True)
             await asyncio.sleep(POLL_SECONDS)

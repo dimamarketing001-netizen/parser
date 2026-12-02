@@ -17,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import re
+import secrets
 import sqlite3
 import time
 from collections import Counter, defaultdict
@@ -54,6 +56,9 @@ CREATE TABLE IF NOT EXISTS seo_reports (id INTEGER PRIMARY KEY AUTOINCREMENT, pr
 def init_reports(path: Path) -> None:
     with closing(seo.connect(path)) as c:
         c.executescript(REPORTS_SCHEMA)
+        if "share" not in {r[1] for r in c.execute("PRAGMA table_info(seo_reports)")}:   # 17a: публичная ссылка для клиента
+            c.execute("ALTER TABLE seo_reports ADD COLUMN share TEXT")
+            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ix_seo_reports_share ON seo_reports(share)")
         c.commit()
 
 
@@ -298,13 +303,45 @@ def build_report(c: sqlite3.Connection, pid: int) -> tuple[str, dict[str, Any]]:
     if m["clusters"]:
         lines.append("Метрика, кластеры с целями: " + "; ".join(f"{x['cluster']} — визитов {x['visits']}, целей {x['conversions']}"
                                                               for x in m["clusters"][:5]))
+    from . import seo_insights as si    # этап 5: распределение, целевые страницы, конкуренты, ответы ИИ
+    dist = si.distribution(c, pid, "yandex", region)
+    if dist["date"]:
+        cu = dist["cumulative"]
+        lines.append(f"Распределение: ТОП-3 — {cu['top3']}, ТОП-10 — {cu['top10']}, ТОП-30 — {cu['top30']}, ТОП-100 — {cu['top100']} "
+                     f"из {dist['total']} ключей; средняя позиция {dist['avg_pos'] or '—'}")
+        d["distribution"] = {k: dist[k] for k in ("date", "total", "cumulative", "avg_pos", "buckets")}
+    tg = si.target_report(c, pid, "yandex", region)["summary"]
+    if tg.get("mismatch"):
+        lines.append(f"Ранжируется не целевая страница: {tg['mismatch']} ключей (вкладка «Целевые страницы»)")
+    sug = [r for r in si.competitor_suggestions(c, pid, "yandex", region)["rows"] if not r["is_competitor"]][:3]
+    if sug:
+        lines.append("Часто в ТОП-10 по нашим ключам, но не в конкурентах: " + ", ".join(f"{r['domain']} ({r['share']} %)" for r in sug))
+    ai = si.ai_report(c, pid)
+    if ai["checked"]:
+        lines.append(f"Ответы ИИ (Яндекс): бренд упомянут в {ai['brand_share']} % ответов, наш сайт в источниках — {ai['ours_share']} %")
     lines.append(f"Расход API за месяц: {d['spend']['month']} ₽ из {d['spend']['budget'] or '∞'} ₽")
     return "\n".join(lines), d
 
 
-def report_html(r: sqlite3.Row, p: sqlite3.Row) -> str:
+def safe_color(v: str) -> str:
+    return v if re.fullmatch(r"#[0-9a-fA-F]{3,8}", v or "") else "#2563eb"
+
+
+def report_html(r: sqlite3.Row, p: sqlite3.Row, st: dict[str, Any] | None = None) -> str:
+    """Печатная версия отчёта. White Label (17a): бренд агентства, логотип, цвет, контакты в подвале, без расхода API."""
+    st = st or {}
+    wl = bool(st.get("wl_enabled"))
     d = json.loads(r["data"] or "{}")
     e = html.escape
+    color = safe_color(st.get("wl_color") or "") if wl else "#111"
+    logo = st.get("wl_logo") or ""
+    logo_html = f'<img src="{e(logo)}" alt="" style="max-height:48px;max-width:220px">' if wl and logo.startswith("https://") else ""
+    brand = e(st.get("wl_brand") or "") if wl else ""
+    footer = e(st.get("wl_footer") or "").replace("\n", "<br>") if wl else ""
+    hide_spend = wl and st.get("wl_hide_spend", True)
+    text_lines = [ln for ln in r["text"].split("\n")[1:] if not (hide_spend and ln.startswith("Расход API"))]
+    dist = d.get("distribution") or {}
+    dist_rows = "".join(f"<tr><td>{e(b['label'])}</td><td>{b['count']}</td></tr>" for b in dist.get("buckets", []))
     rows = "".join(f"<tr><td>{e(x['cluster'])}</td><td>{e(x['name'])}</td><td>{x['keywords']}</td><td>{x['avg_pos'] or '—'}</td>"
                    f"<td>{x['top10']} %</td></tr>" for x in d.get("clusters_p1", []))
     vis = (d.get("visibility") or {}).get("ours") or {}
@@ -312,18 +349,24 @@ def report_html(r: sqlite3.Row, p: sqlite3.Row) -> str:
                    for s in (d.get("visibility") or {}).get("competitors", []))
     q = "".join(f"<tr><td>{e(x['query'])}</td><td>{int(x['shows'] or 0)}</td><td>{int(x['clicks'] or 0)}</td><td>{x['avg_show_pos'] or '—'}</td></tr>"
                 for x in (d.get("webmaster") or {}).get("top_queries", []))
-    body = "".join(f"<p>{e(line)}</p>" for line in r["text"].split("\n")[1:])
-    return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>SEO-отчёт {e(p['domain'])} {e(r['week'])}</title>
+    body = "".join(f"<p>{e(line)}</p>" for line in text_lines)
+    head = f'<div style="display:flex;align-items:center;gap:16px;border-bottom:3px solid {color};padding-bottom:12px">{logo_html}' \
+           f'<div>{f"<div class=m>{brand}</div>" if brand else ""}<h1 style="margin:0">SEO-отчёт · {e(p["name"])} · {e(p["domain"])}</h1></div></div>'
+    return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>SEO-отчёт {e(p['domain'])} {e(r['week'])}</title>
 <style>body{{font:14px/1.5 -apple-system,Segoe UI,Roboto,sans-serif;max-width:900px;margin:32px auto;padding:0 16px;color:#111}}
-h1{{font-size:22px}}h2{{font-size:16px;margin-top:28px}}table{{border-collapse:collapse;width:100%;margin-top:8px}}
+h1{{font-size:22px}}h2{{font-size:16px;margin-top:28px;color:{color}}}table{{border-collapse:collapse;width:100%;margin-top:8px}}
 td,th{{border:1px solid #ddd;padding:6px 8px;text-align:left;font-size:13px}}th{{background:#f4f4f4}}.m{{color:#666;font-size:12px}}
+footer{{margin-top:36px;padding-top:12px;border-top:1px solid #ddd;color:#555;font-size:12px}}
 @media print{{body{{margin:0}}}}</style></head><body>
-<h1>SEO-отчёт · {e(p['name'])} · {e(p['domain'])}</h1><p class="m">Неделя {e(r['week'])}, сформирован {datetime.fromtimestamp(r['created_at'], seo.MSK).strftime('%d.%m.%Y %H:%M')} МСК.
+{head}<p class="m">Неделя {e(r['week'])}, сформирован {datetime.fromtimestamp(r['created_at'], seo.MSK).strftime('%d.%m.%Y %H:%M')} МСК.
 Чтобы сохранить в PDF — «Печать» → «Сохранить как PDF».</p>{body}
 <h2>Видимость: мы и лидеры</h2><table><tr><th>Домен</th><th>Видимость</th><th>ТОП-10</th></tr>
 <tr><td><b>{e(p['domain'])}</b></td><td>{(vis.get('last') or {}).get('weighted', '—')} %</td><td>{(vis.get('last') or {}).get('top10', '—')} %</td></tr>{comp}</table>
+{f'<h2>Распределение позиций</h2><table><tr><th>Позиции</th><th>Ключей</th></tr>{dist_rows}</table>' if dist_rows else ''}
 <h2>Ключи P1 по кластерам</h2><table><tr><th>Кластер</th><th>Название</th><th>Ключей</th><th>Ср. позиция</th><th>ТОП-10</th></tr>{rows or '<tr><td colspan=5>нет данных</td></tr>'}</table>
-<h2>Поисковые запросы в Вебмастере</h2><table><tr><th>Запрос</th><th>Показы</th><th>Клики</th><th>Ср. позиция</th></tr>{q or '<tr><td colspan=4>нет данных — нужен токен Вебмастера</td></tr>'}</table>
+<h2>Поисковые запросы в Вебмастере</h2><table><tr><th>Запрос</th><th>Показы</th><th>Клики</th><th>Ср. позиция</th></tr>{q or '<tr><td colspan=4>нет данных</td></tr>'}</table>
+{f'<footer>{footer}</footer>' if footer else ''}
 </body></html>"""
 
 
@@ -388,6 +431,11 @@ async def daily(path: Path, pid: int, notify: Callable | None = None) -> None:
             notes.append(f"Метрика: {str(exc)[:150]}")
     if st.get("report_enabled") and seo.now_msk().weekday() == int(st.get("report_weekday") or 0) \
             and seo.now_msk().hour >= int(st.get("report_hour") or 9):
+        try:   # этап 5: автоконкуренты и ответы ИИ — раз в неделю, по настройкам
+            from . import seo_insights
+            notes += await seo_insights.weekly(path, pid)
+        except Exception as exc:  # noqa: BLE001
+            notes.append(f"еженедельное: {str(exc)[:150]}")
         r = await make_weekly(path, pid, notify)
         if r.get("skipped"):
             notes.append("недельный отчёт уже был")
@@ -446,7 +494,7 @@ def register(router: APIRouter, path: Path, principal_dep: Callable, user: Calla
     def list_reports(pid: int, principal: dict = Depends(need_user)):
         with closing(seo.connect(path)) as c:
             proj(c, pid)
-            return {"items": [dict(r) for r in c.execute("SELECT id, week, created_at, text, sent FROM seo_reports WHERE project_id=? "
+            return {"items": [dict(r) for r in c.execute("SELECT id, week, created_at, text, sent, share FROM seo_reports WHERE project_id=? "
                                                          "ORDER BY id DESC LIMIT 52", (pid,))]}
 
     @router.post("/projects/{pid}/reports")
@@ -462,4 +510,39 @@ def register(router: APIRouter, path: Path, principal_dep: Callable, user: Calla
             r = c.execute("SELECT * FROM seo_reports WHERE id=? AND project_id=?", (rid, pid)).fetchone()
             if not r:
                 raise HTTPException(status_code=404, detail="Отчёт не найден")
-            return HTMLResponse(report_html(r, p))
+            return HTMLResponse(report_html(r, p, seo.get_settings(c, pid)))
+
+    @router.post("/projects/{pid}/reports/{rid}/share")
+    def share_report(pid: int, rid: int, principal: dict = Depends(need_editor)):
+        """Публичная ссылка на отчёт для клиента (White Label): открывается без входа, отключается кнопкой."""
+        with closing(seo.connect(path)) as c:
+            proj(c, pid)
+            r = c.execute("SELECT * FROM seo_reports WHERE id=? AND project_id=?", (rid, pid)).fetchone()
+            if not r:
+                raise HTTPException(status_code=404, detail="Отчёт не найден")
+            token = r["share"] or secrets.token_urlsafe(24)
+            c.execute("UPDATE seo_reports SET share=? WHERE id=?", (token, rid))
+            c.commit()
+        return {"token": token, "path": f"/api/v1/seo/public/reports/{token}"}
+
+    @router.delete("/projects/{pid}/reports/{rid}/share")
+    def unshare_report(pid: int, rid: int, principal: dict = Depends(need_editor)):
+        with closing(seo.connect(path)) as c:
+            c.execute("UPDATE seo_reports SET share=NULL WHERE id=? AND project_id=?", (rid, pid))
+            c.commit()
+        return {"ok": True}
+
+    @router.get("/public/reports/{token}")
+    def public_report(token: str):
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{20,64}", token or ""):
+            raise HTTPException(status_code=404, detail="Отчёт не найден")
+        with closing(seo.connect(path)) as c:
+            r = c.execute("SELECT * FROM seo_reports WHERE share=?", (token,)).fetchone()
+            if not r:
+                raise HTTPException(status_code=404, detail="Отчёт не найден или ссылка отключена")
+            p = c.execute("SELECT * FROM seo_projects WHERE id=?", (r["project_id"],)).fetchone()
+            st = seo.get_settings(c, r["project_id"])
+            st.setdefault("wl_hide_spend", True)
+            if not st.get("wl_enabled"):           # без White Label клиенту всё равно не показываем расход API
+                st = {**st, "wl_enabled": True, "wl_brand": "", "wl_logo": "", "wl_footer": "", "wl_color": "#111111", "wl_hide_spend": True}
+            return HTMLResponse(report_html(r, p, st), headers={"X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer"})
