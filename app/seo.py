@@ -325,6 +325,7 @@ def recompute_positions(c: sqlite3.Connection, pid: int) -> int:
 
 # ---------- съём ----------
 _locks: dict[int, asyncio.Lock] = {}
+_bg_tasks: set = set()      # сильные ссылки на фоновые задачи (планировщик)
 
 
 async def collect(path: Path, pid: int, mode: str | None = None, kind: str = "manual",
@@ -584,7 +585,9 @@ async def maybe_alert(path: Path, pid: int, date: str, notify: Callable | None) 
                          "WHERE k.project_id=? AND s.date=? AND s.status='pending'", (pid, date)).fetchone()[0]
         done = c.execute("SELECT COUNT(*) FROM seo_snapshots s JOIN seo_keywords k ON k.id=s.keyword_id "
                          "WHERE k.project_id=? AND s.date=? AND s.status='done' AND s.provider!='import'", (pid, date)).fetchone()[0]
-        if pend or not done:
+        running = c.execute("SELECT COUNT(*) FROM seo_tasks WHERE project_id=? AND date=? AND kind IN ('daily','manual') "
+                            "AND finished_at IS NULL AND started_at>?", (pid, date, time.time() - 6 * 3600)).fetchone()[0]
+        if pend or not done or running:   # синхронный съём ещё идёт — алерты посчитаем по полной выдаче (2026-12-02)
             return False
         lines = build_alerts(c, pid, date)
         p = c.execute("SELECT * FROM seo_projects WHERE id=?", (pid,)).fetchone()
@@ -1104,11 +1107,22 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
     from . import seo_links
     seo_links.register(router, path, principal_dep, user, editor, proj, notify)
 
+    async def step(name: str, coro: Any, timeout: float) -> Any:
+        """Шаг планировщика с таймаутом и логом: зависший шаг не останавливает весь цикл (2026-12-02)."""
+        try:
+            return await asyncio.wait_for(coro, timeout)
+        except asyncio.TimeoutError:
+            print(f"[seo] планировщик: «{name}» не уложился в {int(timeout)} с — пропущен", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[seo] планировщик: «{name}»: {type(exc).__name__}: {exc}", flush=True)
+        return None
+
     async def scheduler() -> None:
         await asyncio.sleep(30)
+        print("[seo] планировщик запущен", flush=True)
         while True:
             try:
-                await poll_pending(path)
+                await step("опрос отложенных выдач", poll_pending(path), 900)
                 with closing(connect(path)) as c:
                     projects = c.execute("SELECT id FROM seo_projects").fetchall()
                     plan = []
@@ -1119,15 +1133,17 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
                         if st["schedule"] and not started and now_msk().hour >= int(st["run_hour"]):
                             plan.append(p["id"])
                 for pid in plan:
-                    await collect(path, pid, None, "daily")
+                    print(f"[seo] ежедневный съём, проект {pid}", flush=True)
+                    res = await step(f"съём проекта {pid}", collect(path, pid, None, "daily"), 4 * 3600)
+                    print(f"[seo] съём проекта {pid}: {res}", flush=True)
                 for p in projects:
-                    await maybe_alert(path, p["id"], today(), notify)
+                    await step(f"алерты проекта {p['id']}", maybe_alert(path, p["id"], today(), notify), 300)
                 if now_msk().hour >= 7:   # ссылки — днём: Вебмастер и проверка размещений, раз в сутки
                     for p in projects:
                         with closing(connect(path)) as c:
                             on = get_settings(c, p["id"])["links_daily"]
                         if on:
-                            await seo_links.daily(path, p["id"], notify)
+                            await step(f"ссылки проекта {p['id']}", seo_links.daily(path, p["id"], notify), 3600)
             except Exception as exc:  # noqa: BLE001
                 print(f"[seo] планировщик: {type(exc).__name__}: {exc}", flush=True)
             await asyncio.sleep(POLL_SECONDS)
@@ -1135,6 +1151,7 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
     @router.on_event("startup")
     async def _start() -> None:
         if os.environ.get("SEO_SCHEDULER", "1") != "0":
-            asyncio.get_event_loop().create_task(scheduler())
+            # сильная ссылка: задачу без ссылок asyncio может собрать сборщиком мусора (docs asyncio.create_task)
+            _bg_tasks.add(asyncio.get_event_loop().create_task(scheduler()))
 
     return router
