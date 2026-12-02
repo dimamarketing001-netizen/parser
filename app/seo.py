@@ -496,9 +496,13 @@ def positions_table(c: sqlite3.Connection, pid: int, engine: str, region: int, d
 def visibility_series(c: sqlite3.Connection, pid: int, engine: str, region: int, days: int) -> dict[str, Any]:
     doms = project_domains(c, pid)
     kws = {k["id"]: k for k in c.execute("SELECT id, freq_exact, active FROM seo_keywords WHERE project_id=? AND kind='track'", (pid,))}
-    dates = [r[0] for r in c.execute(
-        "SELECT DISTINCT date FROM seo_positions sp JOIN seo_keywords k ON k.id=sp.keyword_id "
-        "WHERE k.project_id=? AND sp.engine=? AND sp.region=? ORDER BY date DESC LIMIT ?", (pid, engine, region, days))][::-1]
+    cover = c.execute(
+        "SELECT sp.date, COUNT(DISTINCT sp.keyword_id) n FROM seo_positions sp JOIN seo_keywords k ON k.id=sp.keyword_id "
+        "WHERE k.project_id=? AND k.kind='track' AND sp.engine=? AND sp.region=? GROUP BY sp.date ORDER BY sp.date DESC LIMIT ?",
+        (pid, engine, region, days)).fetchall()
+    # видимость сравнима только по одному набору ключей: дни, где снято < 80 % ключей (частичный или пробный съём), не берём
+    full = max((r["n"] for r in cover), default=0)
+    dates = [r["date"] for r in cover if r["n"] >= 0.8 * full][::-1]
     series = []
     for d in doms:
         pts = []

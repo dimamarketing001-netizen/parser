@@ -240,3 +240,17 @@ def test_csv_import_generic():
     parsed = seo.parse_import("keys.csv", data)
     assert parsed["keywords"][0] == {"phrase": "виджет колесо", "cluster": "K01", "target_url": "/w/", "priority": "P1",
                                      "freq_exact": None, "freq_phrase": None, "freq_broad": None}
+
+
+def test_visibility_skips_partial_days():
+    pid = _project("cover", "cover-test.ru")
+    with closing(seo.connect(SEO_DB)) as c:
+        ids = [c.execute("INSERT INTO seo_keywords(project_id,phrase,created_at) VALUES(?,?,?)", (pid, f"к{i}", time.time())).lastrowid for i in range(5)]
+        for kid in ids:   # полный съём
+            c.execute("INSERT INTO seo_positions(keyword_id,domain,date,engine,region,position,url) VALUES(?,?,?,?,?,?,?)",
+                      (kid, "cover-test.ru", "2026-12-02", "yandex", 213, 5, ""))
+        c.execute("INSERT INTO seo_positions(keyword_id,domain,date,engine,region,position,url) VALUES(?,?,?,?,?,?,?)",
+                  (ids[0], "cover-test.ru", "2026-12-01", "yandex", 213, 1, ""))   # пробный запрос по одному ключу
+        c.commit()
+        v = seo.visibility_series(c, pid, "yandex", 213, 30)
+    assert v["dates"] == ["2026-12-02"]
