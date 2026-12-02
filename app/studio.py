@@ -581,7 +581,7 @@ then clothing with colors, notable accessories, pose or action, and the setting 
 Never name or guess who the person is. No quality words, no style words."""
 CHAR_STYLES = ("anime", "pixar", "comic", "toon", "oil", "watercolor", "pastel", "pencil", "sketch", "ink",
                "knife", "glaze", "pointillism", "allaprima",
-               "rembrandt", "sargent", "vrubel", "cezanne", "impasto", "gouache", "monet", "mucha")
+               "rembrandt", "sargent", "vrubel", "cezanne", "impasto", "gouache", "monet", "mucha", "klimt", "hokusai", "vangogh")
 
 
 def char_desc_clean(raw: Any) -> str:
