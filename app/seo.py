@@ -1150,7 +1150,8 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
 
     @router.on_event("startup")
     async def _start() -> None:
-        if os.environ.get("SEO_SCHEDULER", "1") != "0":
+        # обработчик старта роутера срабатывает дважды (видно по логу 02.12) — второй цикл не запускаем
+        if os.environ.get("SEO_SCHEDULER", "1") != "0" and not _bg_tasks:
             # сильная ссылка: задачу без ссылок asyncio может собрать сборщиком мусора (docs asyncio.create_task)
             _bg_tasks.add(asyncio.get_event_loop().create_task(scheduler()))
 
