@@ -39,6 +39,17 @@
 - Доверие к донорам (`seo_links.run_trust`): возраст по Wayback CDX, тематика по леммам ядра, внешние домены на странице, спам-слова, продажа ссылок.
 - White Label: настройки `wl_*`; публичный отчёт `/api/v1/seo/public/reports/{token}` (noindex, без входа, без расхода API).
 
+## Этап 6 (03.12.2026): эффект правок, досье, черновики, перелинковка, ассистент
+
+Модуль `app/seo_growth.py`, прослойка к Разведке `app/seo_intel_bridge.py` (чтение `control.sqlite3`, mode=ro).
+- Эффект правок: `seo_events` (переобход, задачи, черновики, заметки) + `seo_changes`; ключи страницы — где она целевая или ранжируется; до — последний съём до события, после — первый через 7+ дней; «title в выдаче» — по заголовкам наших результатов в снимках.
+- Ответы ИИ: `/ai-sources` (источники без нас), `/ai-visibility/{id}/recommend` (наша страница против цитируемых, краулер).
+- Апдейт: `/updates/explain` — краулер выросших и упавших страниц ТОП-10, сравнение признаков.
+- Досье: `/dossier?domain=`; слежка `seo_comp_pages`/`seo_comp_changes`, ежедневно (`comp_watch`), алерт при новой странице под кластер.
+- YandexGPT: `https://llm.api.cloud.yandex.net/foundationModels/v1/completion`, modelUri `gpt://<folder>/yandexgpt/latest` (настройка `llm_model`), ключ — тот же Api-Key; сервисному аккаунту нужна роль `ai.languageModels.user`. Цена (aistudio.yandex.ru/docs/ru/ai-studio/pricing): Pro 5.1 — 0,8 ₽, Pro 5 — 1,2 ₽ за 1000 токенов (`price_llm`). Черновики `/drafts`, ассистент `/assistant`.
+- Перелинковка `/linking`: из последнего техаудита (`out_links` — ссылки из содержимого без nav/header/footer, `lemmas` — тематика без шаблона).
+- Умный съём (`smart_schedule`): P1, «скачущие» и не снимавшиеся 6+ дней — ежедневно, остальные — раз в неделю; позиции переносятся до 7 дней (`seo.positions_asof`).
+
 ## Где взять доступы
 
 | Что | Где взять | Куда вписать |
