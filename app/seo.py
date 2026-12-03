@@ -67,6 +67,11 @@ DEFAULTS: dict[str, Any] = {
     "wl_enabled": False, "wl_brand": "", "wl_logo": "", "wl_color": "#2563eb", "wl_footer": "", "wl_hide_spend": True,
     "price_gen": 5080.0, "ai_prompts_max": 10, "ai_weekly": False,     # генеративный поиск: 5 080 ₽ / 1000 запросов
     "recrawl_auto": False,
+    # этап 6 (03.12): YandexGPT (Pro 5.1 — 0,8 ₽, Pro 5 — 1,2 ₽ за 1000 токенов), слежка за конкурентами, умный съём, отчёт клиенту
+    "llm_model": "yandexgpt/latest", "price_llm": 1.2, "comp_watch": True,
+    "smart_schedule": False,     # стабильные ключи вне P1 — раз в неделю, позиции между съёмами переносятся (до 7 дней)
+    "wl_client_tg": "",          # чат клиента в Telegram: ссылка на недельный отчёт уходит туда (бот — тот же)
+    "public_base": "https://xn--80ak2afbe.xn--b1ajdba5acbodeeeaj1qb.xn--p1ai",   # адрес ЛК для публичных ссылок
 }
 PRIORITIES = ("P1", "P2", "P3")
 
@@ -360,6 +365,10 @@ async def collect(path: Path, pid: int, mode: str | None = None, kind: str = "ma
             kws = [k for k in c.execute(q, (pid, scope)).fetchall() if not is_minus(k["phrase"], minus)]
             if keyword_ids:
                 kws = [k for k in kws if k["id"] in set(keyword_ids)]
+            elif kind == "daily" and scope == "track" and st.get("smart_schedule"):
+                n_all = len(kws)
+                kws = smart_filter(c, p, kws)
+                print(f"[seo] умный съём, проект {pid}: {len(kws)} из {n_all} ключей", flush=True)
             task = c.execute("INSERT INTO seo_tasks(project_id,kind,date,started_at,note) VALUES(?,?,?,?,?)",
                              (pid, kind if scope == "track" else "gap", date, time.time(), f"режим {mode}")).lastrowid
             c.commit()
@@ -503,9 +512,60 @@ def positions_table(c: sqlite3.Connection, pid: int, engine: str, region: int, d
     return {"dates": dates, "domain": domain, "rows": rows}
 
 
+def asof_window(c: sqlite3.Connection, pid: int) -> int:
+    """Умный съём: позиция ключа, снятого не сегодня, переносится до 7 дней (иначе дни были бы «неполными»)."""
+    return 7 if get_settings(c, pid).get("smart_schedule") else 0
+
+
+def positions_asof(c: sqlite3.Connection, domain: str, engine: str, region: int, date: str, window: int = 0) -> dict[int, tuple[int | None, str]]:
+    if not window:
+        return {r["keyword_id"]: (r["position"], r["url"]) for r in c.execute(
+            "SELECT keyword_id, position, url FROM seo_positions WHERE domain=? AND engine=? AND region=? AND date=?", (domain, engine, region, date))}
+    d0 = (datetime.fromisoformat(date) - timedelta(days=window)).date().isoformat()
+    out: dict[int, tuple[int | None, str]] = {}
+    for r in c.execute("SELECT keyword_id, position, url FROM seo_positions WHERE domain=? AND engine=? AND region=? AND date BETWEEN ? AND ? "
+                       "ORDER BY date", (domain, engine, region, d0, date)):
+        out[r["keyword_id"]] = (r["position"], r["url"])
+    return out
+
+
+def smart_filter(c: sqlite3.Connection, p: sqlite3.Row, kws: list[sqlite3.Row]) -> list[sqlite3.Row]:
+    """Какие ключи снимать сегодня в умном режиме: P1, «скачущие» (за 3 последних съёма позиция менялась больше чем на 1),
+    не снимавшиеся 6+ дней. Остальные — раз в неделю."""
+    region, cut = regions_of(p)[0], (now_msk().date() - timedelta(days=6)).isoformat()
+    out = []
+    for k in kws:
+        if k["priority"] == "P1":
+            out.append(k)
+            continue
+        last = c.execute("SELECT MAX(date) FROM seo_snapshots WHERE keyword_id=? AND status='done'", (k["id"],)).fetchone()[0]
+        if not last or last < cut:
+            out.append(k)
+            continue
+        hist = [r[0] or 101 for r in c.execute("SELECT position FROM seo_positions WHERE keyword_id=? AND domain=? AND engine='yandex' AND region=? "
+                                                "ORDER BY date DESC LIMIT 3", (k["id"], p["domain"], region))]
+        if len(hist) < 3 or max(hist) - min(hist) > 1:
+            out.append(k)
+    return out
+
+
 def visibility_series(c: sqlite3.Connection, pid: int, engine: str, region: int, days: int) -> dict[str, Any]:
     doms = project_domains(c, pid)
     kws = {k["id"]: k for k in c.execute("SELECT id, freq_exact, active FROM seo_keywords WHERE project_id=? AND kind='track'", (pid,))}
+    win = asof_window(c, pid)
+    if win:   # умный съём: покрытие и позиции — с переносом последней известной позиции
+        all_d = [r[0] for r in c.execute("SELECT DISTINCT sp.date FROM seo_positions sp JOIN seo_keywords k ON k.id=sp.keyword_id "
+                                         "WHERE k.project_id=? AND k.kind='track' AND sp.engine=? AND sp.region=? ORDER BY sp.date DESC LIMIT ?",
+                                         (pid, engine, region, days))][::-1]
+        cov = {d: len([x for x in positions_asof(c, doms[0], engine, region, d, win) if x in kws]) for d in all_d}
+        full = max(cov.values(), default=0)
+        dates = [d for d in all_d if cov[d] >= 0.8 * full]
+        series = []
+        for dm in doms:
+            pts = [sp.visibility([(pos, kws[kid]["freq_exact"]) for kid, (pos, _) in positions_asof(c, dm, engine, region, d, win).items()
+                                  if kid in kws]) for d in dates]
+            series.append({"domain": dm, "points": pts, "last": pts[-1] if pts else sp.visibility([])})
+        return {"dates": dates, "series": series}
     cover = c.execute(
         "SELECT sp.date, COUNT(DISTINCT sp.keyword_id) n FROM seo_positions sp JOIN seo_keywords k ON k.id=sp.keyword_id "
         "WHERE k.project_id=? AND k.kind='track' AND sp.engine=? AND sp.region=? GROUP BY sp.date ORDER BY sp.date DESC LIMIT ?",
@@ -1132,6 +1192,9 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
     from . import seo_insights, seo_audit
     seo_insights.register(router, path, principal_dep, user, editor, proj, notify)
     seo_audit.register(router, path, principal_dep, user, editor, proj, notify)
+    # этап 6: эффект правок, ИИ → доноры, апдейты, досье конкурента, черновики, перелинковка, ассистент (app/seo_growth.py)
+    from . import seo_growth
+    seo_growth.register(router, path, principal_dep, user, editor, proj, notify)
 
     async def step(name: str, coro: Any, timeout: float) -> Any:
         """Шаг планировщика с таймаутом и логом: зависший шаг не останавливает весь цикл (2026-12-02)."""
@@ -1172,6 +1235,7 @@ def build_router(principal_dep: Callable, require_user: Callable, data_dir: Path
                             await step(f"ссылки проекта {p['id']}", seo_links.daily(path, p["id"], notify), 3600)
                         await step(f"отчёты проекта {p['id']}", seo_reports.daily(path, p["id"], notify), 1800)
                         await step(f"сайт проекта {p['id']}", seo_audit.daily(path, p["id"], notify), 1800)
+                        await step(f"конкуренты проекта {p['id']}", seo_growth.daily(path, p["id"], notify), 3600)
             except Exception as exc:  # noqa: BLE001
                 print(f"[seo] планировщик: {type(exc).__name__}: {exc}", flush=True)
             await asyncio.sleep(POLL_SECONDS)

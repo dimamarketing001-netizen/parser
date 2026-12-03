@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS seo_team_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL REFERENCES seo_projects(id) ON DELETE CASCADE, cluster TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL, assignee TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'todo', due TEXT NOT NULL DEFAULT '',
     note TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS seo_domain_age (domain TEXT PRIMARY KEY, age_years REAL, checked_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS seo_ai_checks (id INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id INTEGER NOT NULL REFERENCES seo_projects(id) ON DELETE CASCADE, date TEXT NOT NULL, prompt TEXT NOT NULL,
     answer TEXT NOT NULL DEFAULT '', sources TEXT NOT NULL DEFAULT '[]', brand_in_answer INTEGER, ours_in_sources INTEGER,
@@ -92,6 +93,13 @@ def full_dates(c: sqlite3.Connection, pid: int, engine: str, region: int, limit:
         "SELECT sp.date, COUNT(DISTINCT sp.keyword_id) n FROM seo_positions sp JOIN seo_keywords k ON k.id=sp.keyword_id "
         "WHERE k.project_id=? AND k.kind='track' AND sp.engine=? AND sp.region=? GROUP BY sp.date ORDER BY sp.date DESC LIMIT ?",
         (pid, engine, region, limit)).fetchall()
+    win = seo.asof_window(c, pid)
+    if win:   # умный съём: покрытие с переносом последней известной позиции
+        dom = _project(c, pid)["domain"]
+        kids = {k["id"] for k in _track(c, pid)}
+        n = {r["date"]: len([x for x in seo.positions_asof(c, dom, engine, region, r["date"], win) if x in kids]) for r in cover}
+        full = max(n.values(), default=0)
+        return [r["date"] for r in cover if n[r["date"]] >= 0.8 * full][::-1]
     full = max((r["n"] for r in cover), default=0)
     return [r["date"] for r in cover if r["n"] >= 0.8 * full][::-1]
 
@@ -102,10 +110,8 @@ def all_dates(c: sqlite3.Connection, pid: int, engine: str, region: int) -> list
         "WHERE k.project_id=? AND k.kind='track' AND sp.engine=? AND sp.region=? ORDER BY sp.date", (pid, engine, region))]
 
 
-def _positions(c: sqlite3.Connection, domain: str, engine: str, region: int, date: str) -> dict[int, tuple[int | None, str]]:
-    return {r["keyword_id"]: (r["position"], r["url"]) for r in c.execute(
-        "SELECT keyword_id, position, url FROM seo_positions WHERE domain=? AND engine=? AND region=? AND date=?",
-        (domain, engine, region, date))}
+def _positions(c: sqlite3.Connection, domain: str, engine: str, region: int, date: str, window: int = 0) -> dict[int, tuple[int | None, str]]:
+    return seo.positions_asof(c, domain, engine, region, date, window)
 
 
 def _track(c: sqlite3.Connection, pid: int) -> list[sqlite3.Row]:
@@ -130,7 +136,7 @@ def distribution(c: sqlite3.Connection, pid: int, engine: str, region: int, date
     dates = full_dates(c, pid, engine, region)
     date = date or (dates[-1] if dates else "")
     kws = _track(c, pid)
-    pos = _positions(c, p["domain"], engine, region, date) if date else {}
+    pos = _positions(c, p["domain"], engine, region, date, seo.asof_window(c, pid)) if date else {}
     vals = [pos.get(k["id"], (None, ""))[0] for k in kws]
     ranked = [v for v in vals if v]
     buckets, lo = [], 0
@@ -167,7 +173,8 @@ def compare(c: sqlite3.Connection, pid: int, engine: str, region: int, d1: str =
     if not d1:
         prev = [d for d in full if d < d2] or [d for d in dates if d < d2]   # нет раньше полного съёма — любая более ранняя
         d1 = prev[-1] if prev else d2
-    a, b = _positions(c, dom, engine, region, d1), _positions(c, dom, engine, region, d2)
+    w = seo.asof_window(c, pid)
+    a, b = _positions(c, dom, engine, region, d1, w), _positions(c, dom, engine, region, d2, w)
     rows, summary = [], Counter()
     for k in _track(c, pid):
         if k["id"] not in a and k["id"] not in b:
@@ -202,7 +209,7 @@ def target_report(c: sqlite3.Connection, pid: int, engine: str, region: int) -> 
     p = _project(c, pid)
     dates = full_dates(c, pid, engine, region)
     date = dates[-1] if dates else ""
-    pos = _positions(c, p["domain"], engine, region, date) if date else {}
+    pos = _positions(c, p["domain"], engine, region, date, seo.asof_window(c, pid)) if date else {}
     cl_url = {r["code"]: r["url"] for r in c.execute("SELECT code, url FROM seo_clusters WHERE project_id=?", (pid,))}
     rows, summary = [], Counter()
     for k in _track(c, pid):
@@ -289,6 +296,7 @@ def query_props(c: sqlite3.Connection, pid: int, engine: str, region: int) -> di
             breadth[d] += 1
     n_k = max(1, len(items_by_k))
     seasons = season_index(c, pid)
+    ages = {r["domain"]: r["age_years"] for r in c.execute("SELECT domain, age_years FROM seo_domain_age")}
     rows = []
     for k in _track(c, pid):
         items = [it for it in items_by_k.get(k["id"], []) if not sp.domain_match(it["domain"], p["domain"])]
@@ -298,7 +306,13 @@ def query_props(c: sqlite3.Connection, pid: int, engine: str, region: int) -> di
             strong = sum(1 for it in items if is_portal(it["domain"]) or breadth[it["domain"]] / n_k >= 0.25)
             home = sum(1 for it in items if sp.url_key(it["url"]) == sp.norm_host(it["domain"]))
             avg_b = statistics.mean(breadth[it["domain"]] / n_k for it in items)
-            kd = round(100 * (0.5 * strong / len(items) + 0.2 * home / len(items) + 0.3 * min(1.0, avg_b * 3)))
+            known = [ages[dom_key(it["domain"])] for it in items if dom_key(it["domain"]) in ages and ages[dom_key(it["domain"])] is not None]
+            if len(known) >= max(3, len(items) // 2):   # возраст доменов известен — учитываем: старые сайты сложнее обойти
+                old = sum(1 for a in known if a >= 5) / len(known)
+                kd = round(100 * (0.4 * strong / len(items) + 0.15 * home / len(items) + 0.25 * min(1.0, avg_b * 3) + 0.2 * old))
+                row["old_domains"] = round(100 * old)
+            else:
+                kd = round(100 * (0.5 * strong / len(items) + 0.2 * home / len(items) + 0.3 * min(1.0, avg_b * 3)))
             com = sum(1 for it in items if COMMERCE_RE.search((it["title"] or "") + " " + it["url"]))
             inf = sum(1 for it in items if is_info(it))
             share_c, share_i = com / len(items), inf / len(items)
@@ -323,6 +337,39 @@ def query_props(c: sqlite3.Connection, pid: int, engine: str, region: int) -> di
                         "informational": sum(1 for r in have if r["intent"] == "информационный"),
                         "geo_dependent": sum(1 for r in rows if r.get("geo") == "геозависимый"),
                         "seasonal": sum(1 for r in rows if (r.get("season") or {}).get("seasonal"))}}
+
+
+def dom_key(host: str) -> str:
+    from . import seo_links as sl
+    h = sp.norm_host(host)
+    return h if h in PORTALS else sl.reg_domain(h)
+
+
+async def run_domain_ages(path: Path, pid: int, limit: int = 200) -> dict[str, Any]:
+    """Возраст доменов из ТОП-10 по ключам проекта (Wayback CDX, бесплатно) — для уточнения KD. Раз в 90 дней."""
+    from . import seo_links as sl
+    with closing(seo.connect(path)) as c:
+        p = _project(c, pid)
+        snaps = sem.latest_snapshots(c, pid, seo.regions_of(p)[0], "yandex", ("track",))
+        doms = Counter(dom_key(it["domain"]) for s in snaps.values() for it in sem.snapshot_items(c, s["id"], 10))
+        fresh = {r[0] for r in c.execute("SELECT domain FROM seo_domain_age WHERE checked_at>?", (time.time() - 90 * 86400,))}
+        task = sem._task(c, pid, "domain_age", "возраст доменов ТОП-10")
+    todo = [d for d, _ in doms.most_common() if d not in fresh][:limit]
+    done = 0
+    sem_ = asyncio.Semaphore(4)
+    async with httpx.AsyncClient(headers={"User-Agent": sem.CRAWL_UA}) as cl:
+        async def one(d: str) -> None:
+            nonlocal done
+            async with sem_:
+                age = await sl.wayback_age(cl, d)
+                with closing(seo.connect(path)) as c:
+                    c.execute("INSERT OR REPLACE INTO seo_domain_age(domain,age_years,checked_at) VALUES(?,?,?)", (d, age, time.time()))
+                    c.commit()
+                done += 1
+        await asyncio.gather(*(one(d) for d in todo))
+    with closing(seo.connect(path)) as c:
+        sem._finish(c, task, 0, 0, 0, f"возраст определён у {done} доменов")
+    return {"ok": True, "checked": done}
 
 
 def is_info(it: dict[str, Any]) -> bool:
@@ -502,7 +549,7 @@ async def run_seasonality(path: Path, pid: int, keyword_ids: list[int] | None = 
 def forecast(c: sqlite3.Connection, pid: int, engine: str, region: int, target_pos: int = 3) -> dict[str, Any]:
     p = _project(c, pid)
     dates = full_dates(c, pid, engine, region)
-    pos = _positions(c, p["domain"], engine, region, dates[-1]) if dates else {}
+    pos = _positions(c, p["domain"], engine, region, dates[-1], seo.asof_window(c, pid)) if dates else {}
     names = {r["code"]: (r["name"], r["url"]) for r in c.execute("SELECT code, name, url FROM seo_clusters WHERE project_id=?", (pid,))}
     agg: dict[str, dict[str, Any]] = {}
     for k in _track(c, pid):
@@ -516,15 +563,33 @@ def forecast(c: sqlite3.Connection, pid: int, engine: str, region: int, target_p
         a["potential"] += f * max(sp.ctr(cur), sp.ctr(target_pos))
         a["p1"] += k["priority"] == "P1"
         a["top10"] += bool(cur and cur <= 10)
+    # сезонность кластера (Wordstat за 24 месяца): множитель на ближайшие 3 месяца и пик
+    prof: dict[str, dict[int, list[int]]] = defaultdict(lambda: defaultdict(list))
+    per: dict[tuple[str, str], int] = defaultdict(int)
+    for r in c.execute("SELECT k.cluster, s.month, s.count FROM seo_season s JOIN seo_keywords k ON k.id=s.keyword_id "
+                       "WHERE k.project_id=? AND k.kind='track'", (pid,)):
+        per[(r["cluster"] or "—", r["month"])] += int(r["count"] or 0)
+    for (cl, m), v in per.items():
+        prof[cl][int(m[5:7])].append(v)
+    m0 = seo.now_msk().month
+    nxt = [(m0 + i - 1) % 12 + 1 for i in (1, 2, 3)]
     rows = []
     for a in agg.values():
         nm, url = names.get(a["cluster"], ("", ""))
-        rows.append({**a, "name": nm, "url": url, "now": round(a["now"]), "potential": round(a["potential"]),
-                     "gain": round(a["potential"] - a["now"])})
+        row = {**a, "name": nm, "url": url, "now": round(a["now"]), "potential": round(a["potential"]),
+               "gain": round(a["potential"] - a["now"])}
+        pr = {mm: statistics.mean(v) for mm, v in prof.get(a["cluster"], {}).items()}
+        if len(pr) >= 10 and statistics.mean(pr.values()) > 0:
+            avg = statistics.mean(pr.values())
+            row["season_next3"] = round(statistics.mean(pr.get(mm, avg) for mm in nxt) / avg, 2)
+            row["season_peak"] = max(pr, key=pr.get)
+            row["gain_next3"] = round(row["gain"] * row["season_next3"])
+        rows.append(row)
     rows.sort(key=lambda r: -r["gain"])
     return {"date": dates[-1] if dates else "", "target_pos": target_pos, "rows": rows,
             "total": {"now": sum(r["now"] for r in rows), "potential": sum(r["potential"] for r in rows)},
-            "note": "Визиты в месяц ≈ точная частота Wordstat × CTR позиции (усреднённая кривая Яндекса)."}
+            "note": "Визиты в месяц ≈ точная частота Wordstat × CTR позиции (усреднённая кривая Яндекса); "
+                    "сезонность — множитель ближайших 3 месяцев к среднему за год."}
 
 
 def suggest_tasks(c: sqlite3.Connection, pid: int, engine: str, region: int) -> list[dict[str, str]]:
@@ -740,6 +805,12 @@ def register(router: APIRouter, path: Path, principal_dep: Callable, user: Calla
             p = proj(c, pid)
             return competitor_suggestions(c, pid, engine, reg(c, p, region))
 
+    @router.post("/projects/{pid}/insights/domain-ages")
+    async def post_ages(pid: int, principal: dict = Depends(need_editor)):
+        with closing(seo.connect(path)) as c:
+            proj(c, pid)
+        return bg(pid, "domain_age", lambda: run_domain_ages(path, pid))
+
     @router.get("/projects/{pid}/insights/season")
     def get_season(pid: int, principal: dict = Depends(need_user)):
         with closing(seo.connect(path)) as c:
@@ -778,9 +849,20 @@ def register(router: APIRouter, path: Path, principal_dep: Callable, user: Calla
     @router.put("/projects/{pid}/team-tasks/{tid}")
     def put_task(pid: int, tid: int, body: TaskIn, principal: dict = Depends(need_editor)):
         with closing(seo.connect(path)) as c:
+            old = c.execute("SELECT * FROM seo_team_tasks WHERE id=? AND project_id=?", (tid, pid)).fetchone()
             n = c.execute("UPDATE seo_team_tasks SET cluster=?, title=?, assignee=?, status=?, due=?, note=?, updated_at=? "
                           "WHERE id=? AND project_id=?", (body.cluster, body.title.strip(), body.assignee.strip(), body.status, body.due,
                                                           body.note, time.time(), tid, pid)).rowcount
+            if old and old["status"] != "done" and body.status == "done":   # выполненная задача — событие для «Эффекта правок»
+                from . import seo_growth
+                p = c.execute("SELECT * FROM seo_projects WHERE id=?", (pid,)).fetchone()
+                m = re.search(r"(https?://\S+|/[\w\-/.]+)", (body.note or "") + " " + body.title)
+                url = seo_growth.abs_url(p, m.group(1)) if m else ""
+                if not url and body.cluster:
+                    cl = c.execute("SELECT url FROM seo_clusters WHERE project_id=? AND code=?", (pid, body.cluster)).fetchone()
+                    url = seo_growth.abs_url(p, cl["url"]) if cl and cl["url"] else ""
+                seo_growth.log_event(c, pid, url, "task_done", "Задача выполнена: " + body.title.strip()[:200],
+                                     ("исполнитель: " + body.assignee) if body.assignee else "")
             c.commit()
         if not n:
             raise HTTPException(status_code=404, detail="Задача не найдена")

@@ -123,7 +123,7 @@ def parse_html(html: str, url: str, host: str) -> dict[str, Any]:
     no_alt = sum(1 for i in imgs if not (i.get("alt") or "").strip())
     mixed = url.startswith("https://") and any((t.get("src") or "").startswith("http://")
                                                for t in soup.find_all(["img", "script", "iframe"]))
-    links = []
+    links, anchors = [], []
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
         if href.startswith(("mailto:", "tel:", "javascript:", "#")):
@@ -132,12 +132,17 @@ def parse_html(html: str, url: str, host: str) -> dict[str, Any]:
         h = urlsplit(absu).hostname or ""
         if absu.startswith("http") and sp.norm_host(h) == host:
             links.append(absu)
+            if len(anchors) < 400:   # для перелинковки: куда ведёт и с каким анкором
+                anchors.append([sp.url_key(absu), " ".join(a.get_text(" ").split())[:80]])
     for t in soup(["script", "style", "noscript", "svg"]):
         t.decompose()
     text = " ".join(soup.get_text(" ").split())
+    toks = sem.tokens(text)
+    lem = Counter(lm for lm, stop in (sem.lemma(w) for w in toks[:6000]) if not stop and len(lm) > 2)
+    lem = [w for w, _ in lem.most_common(250)]
     return {"title": title, "description": desc, "h1": h1, "canonical": canonical, "robots": robots,
-            "words": len(sem.tokens(text)), "text_hash": text_hash(text), "images": len(imgs), "img_no_alt": no_alt,
-            "mixed": mixed, "links": list(dict.fromkeys(links))}
+            "words": len(toks), "text_hash": text_hash(text), "images": len(imgs), "img_no_alt": no_alt,
+            "mixed": mixed, "links": list(dict.fromkeys(links)), "out_links": anchors, "lemmas": lem}
 
 
 async def fetch(cl: httpx.AsyncClient, url: str, max_redirects: int = 5) -> dict[str, Any]:
@@ -592,6 +597,10 @@ async def recrawl_send(path: Path, pid: int, urls: list[str] | None = None) -> d
             state, err, tid = "IN_PROGRESS", "", j.get("task_id")
             sent += 1
             left -= 1
+            with closing(seo.connect(path)) as c:      # событие для «Эффекта правок»
+                from . import seo_growth
+                seo_growth.log_event(c, pid, r["url"], "recrawl", "Отправлена на переобход в Вебмастер")
+                c.commit()
         except sl.WebmasterError as exc:
             state, err, tid = "ERROR", str(exc)[:300], None
             errors += 1

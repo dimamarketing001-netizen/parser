@@ -390,6 +390,18 @@ async def make_weekly(path: Path, pid: int, notify: Callable | None = None, forc
             sent.append("telegram")
         except Exception as exc:  # noqa: BLE001
             print(f"[seo] отчёт в telegram: {exc}", flush=True)
+    if st.get("wl_client_tg") and st.get("tg_bot_token"):   # White Label: клиенту — ссылка на отчёт в его чат
+        try:
+            with closing(seo.connect(path)) as c:
+                tok = c.execute("SELECT share FROM seo_reports WHERE id=?", (rid,)).fetchone()[0] or secrets.token_urlsafe(24)
+                c.execute("UPDATE seo_reports SET share=? WHERE id=?", (tok, rid))
+                c.commit()
+            brand = st.get("wl_brand") or "SEO"
+            await seo.send_telegram(st["tg_bot_token"], st["wl_client_tg"],
+                                    f"{brand}: недельный отчёт по {p['domain']} ({wk})\n{st.get('public_base', '').rstrip('/')}/api/v1/seo/public/reports/{tok}")
+            sent.append("клиенту")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[seo] отчёт клиенту: {exc}", flush=True)
     if notify and p["created_by"]:
         try:
             notify(int(p["created_by"]), f"SEO: недельный отчёт {p['domain']}", text.split("\n")[1] if "\n" in text else text, "#/seo-reports")
