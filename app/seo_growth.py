@@ -44,6 +44,9 @@ from . import seo_semantics as sem
 LLM_URL = "https://llm.api.cloud.yandex.net/foundationModels/v1/completion"
 FIELD_NAMES = {"status": "код ответа", "final_url": "редирект", "title": "title", "description": "description", "h1": "H1",
                "canonical": "canonical", "robots": "meta robots", "text": "текст", "robots_txt": "robots.txt"}
+# служебные страницы — плохие доноры для внутренних ссылок
+SERVICE_PAGE = re.compile(r"/(terms|privacy|policy|offer|oferta|agreement|soglashenie|politika|personal|cookie-policy|contacts?|login|"
+                          r"register|signup|auth|cart|checkout|404|sitemap|search)(/|$|\.)", re.I)
 EVENT_KINDS = {"change": "изменение страницы", "recrawl": "отправлена на переобход", "task_done": "задача выполнена",
                "note": "заметка", "draft": "опубликован черновик"}
 GROWTH_SCHEMA = """
@@ -764,7 +767,7 @@ def linking(c: sqlite3.Connection, pid: int) -> dict[str, Any]:
         exact_share = sum(n for a_, n in used.items() if a_ in {x.lower() for x in phrases}) / max(1, sum(used.values()))
         cands = []
         for key, d in pages.items():
-            if key == tkey or key in linked_from:
+            if key == tkey or key in linked_from or SERVICE_PAGE.search(key):
                 continue
             pl = set(d.get("lemmas") or [])
             common = lem & pl
