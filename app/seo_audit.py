@@ -123,22 +123,29 @@ def parse_html(html: str, url: str, host: str) -> dict[str, Any]:
     no_alt = sum(1 for i in imgs if not (i.get("alt") or "").strip())
     mixed = url.startswith("https://") and any((t.get("src") or "").startswith("http://")
                                                for t in soup.find_all(["img", "script", "iframe"]))
-    links, anchors = [], []
-    for a in soup.find_all("a", href=True):
+    def internal(a: Any) -> str:
         href = a["href"].strip()
         if href.startswith(("mailto:", "tel:", "javascript:", "#")):
-            continue
+            return ""
         absu = urldefrag(urljoin(url, href))[0]
-        h = urlsplit(absu).hostname or ""
-        if absu.startswith("http") and sp.norm_host(h) == host:
-            links.append(absu)
-            if len(anchors) < 400:   # для перелинковки: куда ведёт и с каким анкором
-                anchors.append([sp.url_key(absu), " ".join(a.get_text(" ").split())[:80]])
+        return absu if absu.startswith("http") and sp.norm_host(urlsplit(absu).hostname or "") == host else ""
+    links = [u for u in (internal(a) for a in soup.find_all("a", href=True)) if u]      # для обхода — все ссылки
     for t in soup(["script", "style", "noscript", "svg"]):
         t.decompose()
     text = " ".join(soup.get_text(" ").split())
     toks = sem.tokens(text)
-    lem = Counter(lm for lm, stop in (sem.lemma(w) for w in toks[:6000]) if not stop and len(lm) > 2)
+    # тематика страницы — без меню, шапки и подвала (иначе у всех страниц одинаковые слова из навигации)
+    for t in soup(["nav", "header", "footer", "aside"]):
+        t.decompose()
+    for t in soup.find_all(attrs={"class": re.compile(r"(^|[\s_-])(menu|nav|navbar|footer|header|cookie|breadcrumbs?)([\s_-]|$)", re.I)}):
+        t.decompose()
+    anchors = []   # для перелинковки — только ссылки из содержимого (сквозное меню не в счёт): куда ведёт и с каким анкором
+    for a in soup.find_all("a", href=True):
+        u = internal(a)
+        if u and len(anchors) < 400:
+            anchors.append([sp.url_key(u), " ".join(a.get_text(" ").split())[:80]])
+    body_toks = sem.tokens(" ".join(soup.get_text(" ").split())) or toks
+    lem = Counter(lm for lm, stop in (sem.lemma(w) for w in body_toks[:6000]) if not stop and len(lm) > 2)
     lem = [w for w, _ in lem.most_common(250)]
     return {"title": title, "description": desc, "h1": h1, "canonical": canonical, "robots": robots,
             "words": len(toks), "text_hash": text_hash(text), "images": len(imgs), "img_no_alt": no_alt,

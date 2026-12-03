@@ -745,6 +745,9 @@ def linking(c: sqlite3.Connection, pid: int) -> dict[str, Any]:
             pages[sp.url_key(d.get("final_url") or r["url"])] = d
     if not any("lemmas" in d for d in pages.values()):
         return {"audit": dict(a), "targets": [], "summary": {}, "need_rerun": True}
+    # слова шаблона (меню, подвал, баннер cookie) есть почти на всех страницах — по ним тематику не сравниваем
+    df = Counter(lm for d in pages.values() for lm in set(d.get("lemmas") or []))
+    boiler = {lm for lm, n in df.items() if n > 0.9 * len(pages)} if len(pages) >= 10 else set()
     inbound: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for key, d in pages.items():
         for to, anchor in d.get("out_links") or []:
@@ -759,7 +762,9 @@ def linking(c: sqlite3.Connection, pid: int) -> dict[str, Any]:
                         "ORDER BY COALESCE(freq_exact,0) DESC", (pid, cl["code"])).fetchall()
         if not kws or tkey not in pages:
             continue
-        lem = set().union(*(sem.content_lemmas(k["phrase"]) for k in kws))
+        lem = set().union(*(sem.content_lemmas(k["phrase"]) for k in kws)) - boiler
+        if len(lem) < 2:
+            lem = set().union(*(sem.content_lemmas(k["phrase"]) for k in kws))
         have = list(dict.fromkeys(inbound.get(tkey, [])))          # одна страница с одним анкором — один раз (меню повторяется)
         linked_from = {f for f, _ in have}
         used = Counter(x.lower() for _, x in have if x)
@@ -769,7 +774,7 @@ def linking(c: sqlite3.Connection, pid: int) -> dict[str, Any]:
         for key, d in pages.items():
             if key == tkey or key in linked_from or SERVICE_PAGE.search(key):
                 continue
-            pl = set(d.get("lemmas") or [])
+            pl = set(d.get("lemmas") or []) - boiler
             common = lem & pl
             score = len(common) / max(1, len(lem))
             if len(common) >= 2 and score >= 0.34:
