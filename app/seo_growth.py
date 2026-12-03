@@ -514,14 +514,16 @@ def dossier(c: sqlite3.Connection, pid: int, domain: str, engine: str, region: i
         "SELECT source_url FROM seo_backlinks WHERE project_id=? AND target_domain=? AND status='live'", (pid, domain)))
     changes = [dict(r) for r in c.execute("SELECT * FROM seo_comp_changes WHERE project_id=? AND domain=? ORDER BY id DESC LIMIT 100",
                                           (pid, domain))]
-    site = c.execute("SELECT COUNT(*) n, SUM(in_sitemap) sm, SUM(first_seen>=?) new30 FROM seo_comp_pages WHERE project_id=? AND domain=? AND removed=0",
-                     (d_add(seo.today(), -30), pid, domain)).fetchone()
+    site = c.execute("SELECT COUNT(*) n, SUM(in_sitemap) sm FROM seo_comp_pages WHERE project_id=? AND domain=? AND removed=0",
+                     (pid, domain)).fetchone()
+    new30 = c.execute("SELECT COUNT(*) FROM seo_comp_changes WHERE project_id=? AND domain=? AND kind='new_page' AND date>=?",   # не первый снимок
+                      (pid, domain, d_add(seo.today(), -30))).fetchone()[0]
     return {"domain": domain, "dates": vis["dates"], "visibility": series, "ours_visibility": ours_s,
             "keywords_ranked": len(poss), "top10": top10, "avg_pos": round(statistics.mean(poss), 1) if poss else None,
             "beats_us": beats, "pages": sorted(pages.values(), key=lambda x: (-len(x["keywords"]), -x["freq"]))[:50],
             "donors": [{"host": h, "links": n, "trust": (tm.get(h) or {}).get("score")} for h, n in donors.most_common(20)],
             "donors_total": len(donors), "changes": changes,
-            "site": {"pages": site["n"] or 0, "in_sitemap": site["sm"] or 0, "new_30d": site["new30"] or 0}, "ads": intel_ads(domain)}
+            "site": {"pages": site["n"] or 0, "in_sitemap": site["sm"] or 0, "new_30d": new30}, "ads": intel_ads(domain)}
 
 
 async def watch_competitors(path: Path, pid: int, notify: Callable | None = None, max_new_fetch: int = 15) -> dict[str, Any]:
@@ -755,7 +757,7 @@ def linking(c: sqlite3.Connection, pid: int) -> dict[str, Any]:
         if not kws or tkey not in pages:
             continue
         lem = set().union(*(sem.content_lemmas(k["phrase"]) for k in kws))
-        have = inbound.get(tkey, [])
+        have = list(dict.fromkeys(inbound.get(tkey, [])))          # одна страница с одним анкором — один раз (меню повторяется)
         linked_from = {f for f, _ in have}
         used = Counter(x.lower() for _, x in have if x)
         phrases = [k["phrase"] for k in kws]
@@ -778,7 +780,7 @@ def linking(c: sqlite3.Connection, pid: int) -> dict[str, Any]:
                 anchor = ["подробнее о том, как ", "сервис: ", "читайте: "][i % 3] + anchor
             sugg.append({"from": d.get("final_url") or key, "from_title": d.get("title", ""), "score": round(score, 2),
                          "from_inlinks": inl, "anchor": anchor, "common": sorted(lem & set(d.get("lemmas") or []))[:8]})
-        targets.append({"cluster": cl["code"], "name": cl["name"], "url": abs_url(p, cl["url"]), "inlinks": len(have),
+        targets.append({"cluster": cl["code"], "name": cl["name"], "url": abs_url(p, cl["url"]), "inlinks": len(linked_from),
                         "anchors": used.most_common(6), "exact_share": round(100 * exact_share), "gain": gain.get(cl["code"], 0),
                         "priority": min((k["priority"] for k in kws), default="P3"), "suggestions": sugg})
     targets.sort(key=lambda t: (t["priority"], -t["gain"], t["inlinks"]))
