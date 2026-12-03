@@ -120,7 +120,8 @@ def parse_html(html: str, url: str, host: str) -> dict[str, Any]:
     canonical = urljoin(url, can.get("href").strip()) if can and can.get("href") else ""
     h1 = [" ".join(h.get_text(" ").split()) for h in soup.find_all("h1")][:5]
     imgs = soup.find_all("img")
-    no_alt = sum(1 for i in imgs if not (i.get("alt") or "").strip())
+    # alt="" — законная пометка декоративной картинки (и пикселя счётчика); ошибка — только картинка совсем без alt
+    no_alt = sum(1 for i in imgs if i.get("alt") is None)
     mixed = url.startswith("https://") and any((t.get("src") or "").startswith("http://")
                                                for t in soup.find_all(["img", "script", "iframe"]))
     def internal(a: Any) -> str:
@@ -404,7 +405,10 @@ def watch_urls(c: sqlite3.Connection, pid: int) -> list[str]:
     urls = [f"https://{host}/"]
     for r in c.execute("SELECT url FROM seo_clusters WHERE project_id=? AND url!='' UNION SELECT target_url FROM seo_keywords "
                        "WHERE project_id=? AND kind='track' AND target_url!=''", (pid, pid)):
-        u = r[0].strip()
+        # в URL кластера бывают пояснения: «/products/consent/ (блок шаблонов)», «/x/ + карточка на wordpress.org»
+        u = (r[0].strip().split() or [""])[0]
+        if not u:
+            continue
         if u.startswith("/"):
             u = f"https://{host}{u}"
         elif "//" not in u:
@@ -649,8 +653,12 @@ async def daily(path: Path, pid: int, notify: Callable | None = None) -> None:
         notes.append(f"изменения: страниц {r['urls']}, изменений {r['changes']} (важных {r['important']})")
     if st.get("wm_token"):
         try:
-            r = await sync_indexing(path, pid)
-            notes.append(f"в поиске {r['in_search']} страниц")
+            # Пока Вебмастер не загрузил данные сайта (HOST_NOT_LOADED), индексации нет, а переобход уже работает
+            try:
+                r = await sync_indexing(path, pid)
+                notes.append(f"в поиске {r['in_search']} страниц")
+            except sl.WebmasterError as exc:
+                notes.append(f"индексация: {str(exc)[:120]}")
             if st.get("recrawl_auto"):
                 r = await recrawl_send(path, pid)
                 notes.append(f"переобход: отправлено {r['sent']}" + (f" ({r['note']})" if r.get("note") else ""))
